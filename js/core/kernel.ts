@@ -257,6 +257,12 @@ export interface KernelConfig {
 	cpus?: number;
 	/** Start a secondary CPU's thread (Platform.spawnCpu); without it an SMP kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
+	/**
+	 * Remote CPUs (kwnode-host.ts leaseRemoteCores): `cores` more CPUs after
+	 * the `cpus` local ones, numbered from `first`, whose user code runs on
+	 * the cores of the lease `lease` at `url` (CpuInit.remote). SMP only.
+	 */
+	remote?: { url: string; lease: { id: number; key: bigint }; first: number; cores: number; quantumMs: number };
 	/** Why spawnCpu cannot work on this thread (Platform.whyNoCpus), checked once; a reason gives an SMP kernel one CPU. */
 	whyNoCpus?: () => CpuBlocker | undefined;
 	/**
@@ -517,7 +523,7 @@ export class Kernel {
 			limit = "unsupported";
 			this.log("[host] this platform cannot start CPU threads: the SMP kernel runs on one CPU");
 		} else if (smp) {
-			const why = cpus > 1 ? opts.whyNoCpus?.() : undefined;
+			const why = cpus > 1 || opts.remote ? opts.whyNoCpus?.() : undefined;
 			if (why) {
 				limit = why.reason;
 				this.log(`[host] cannot start CPU threads here (${why.message}): the SMP kernel runs on one CPU`);
@@ -526,6 +532,11 @@ export class Kernel {
 				this.cpus = MAX_CPUS;
 				this.log(`[host] ${cpus} CPUs asked: the SMP kernel runs on at most ${MAX_CPUS}`);
 			} else this.cpus = cpus;
+			const rc = opts.remote;
+			if (rc && !why && opts.spawnCpu && rc.first === this.cpus && this.cpus + rc.cores <= MAX_CPUS) this.cpus += rc.cores;
+			else if (rc) this.log(`[host] the kwnode's ${rc.cores} cores are not used (the kernel runs on ${this.cpus} CPUs)`);
+		} else if (opts.remote) {
+			this.log("[host] the kwnode's cores need the SMP kernel (cpus: 2 or more)");
 		}
 		if (limit) this.cpuLimit = { requested: cpus, reason: limit };
 		if (this.cpus > 1) this.initConsoleRing();
@@ -663,6 +674,9 @@ export class Kernel {
 				resume: !!this.opts.restore,
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
+				remote: this.opts.remote && cpu >= this.opts.remote.first ? {
+					url: this.opts.remote.url, lease: this.opts.remote.lease, core: cpu - this.opts.remote.first, quantumMs: this.opts.remote.quantumMs,
+				} : undefined,
 			});
 		} catch (e) {
 			this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);
@@ -1169,6 +1183,12 @@ export class Kernel {
 			},
 			wasm_cpu_count: (): number => k.cpus,
 			wasm_cpu_start: (cpu: number, idle: bigint): number => k.startCpu(cpu, idle),
+			// Remote CPUs (KW_REMOTE_CPUS): CPU 0 is never one (cpu.ts serves the others).
+			wasm_remote_cpu: (): number => 0,
+			wasm_remote_run: (): number => {
+				k.fatal("wasm_remote_run on CPU 0");
+				return 3;
+			},
 			// The task started on a fresh stack on another CPU: its old one
 			// here never runs again (kernel process.c, kw_stack_drain()).
 			wasm_stack_drop(task: bigint): void {

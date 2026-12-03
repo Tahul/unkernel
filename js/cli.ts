@@ -55,6 +55,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
+       [--node ws://HOST:PORT/#token=SECRET]... [--node-cores N]
        [--restore FILE]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -222,6 +223,13 @@ answers (it needs vsock). :ro makes it read-only. Each guest write(2) reaches
 the host as it happens; host changes show in the guest within 1 s. Files show
 as uid and gid 1000's (the distro images' user); symlinks stay symlinks and are
 never followed on the host.
+
+--node URL uses a kwnode (node/README.md), a machine that rents its cores and
+GPU to the guest (repeatable). The first node with cores adds them as CPUs
+after the --cpus local ones (all it offers, or --node-cores N; 0: none); they
+boot isolated, so taskset -c CPU or numactl puts work there. The guest's
+Vulkan (and GL, if offered) runs on the first node with each renderer. It
+needs vsock; remote CPUs need a kernel with KW_REMOTE_CPUS.
 
 --forward HOSTPORT:GUESTPORT listens on the host's 127.0.0.1:HOSTPORT and
 connects each connection to the guest's 127.0.0.1:GUESTPORT (repeatable), e.g.
@@ -599,6 +607,18 @@ for (const [i, a] of args.entries()) {
 	}
 	forwards.push({ host, guest });
 }
+// --node URL (repeatable): kwnodes (js/core/kwnode.ts).
+const nodes = args.flatMap((a, i) => (a === "--node" ? [args[i + 1] ?? ""] : []));
+for (const n of nodes) {
+	if (!/^wss?:\/\//.test(n)) {
+		process.stderr.write(`[host] --node ws://HOST:PORT/#token=SECRET, not ${JSON.stringify(n)}\n`);
+		process.exit(1);
+	}
+}
+if (nodes.length && flag("no-vsock")) {
+	process.stderr.write("[host] --node needs vsock (the guest's GPU streams run over it); drop --no-vsock\n");
+	process.exit(1);
+}
 if (flag("wasi") && flag("no-vsock")) {
 	process.stderr.write("[host] --wasi needs vsock (kwwasi connects over it); drop --no-vsock\n");
 	process.exit(1);
@@ -684,6 +704,8 @@ try {
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
 		mounts,
+		nodes,
+		nodeCores: opt("node-cores") === undefined ? undefined : Number(opt("node-cores")),
 		restore,
 		distro,
 		profile,

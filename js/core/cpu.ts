@@ -20,6 +20,8 @@
 
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
+import { KwNode } from "./kwnode.ts";
+import { RemoteCpu } from "./kwnode-cpu.ts";
 import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
@@ -103,6 +105,11 @@ export interface CpuInit {
 	console: SharedArrayBuffer;
 	/** What a full ring makes this CPU do: wait for the reader, or post the records to CPU 0's host. */
 	consoleFull: ConsoleFull;
+	/**
+	 * A remote CPU (kwnode-cpu.ts): its user code runs on core `core` of the
+	 * kwnode at `url`, which this thread joins on the lease CPU 0's host holds.
+	 */
+	remote?: { url: string; lease: { id: number; key: bigint }; core: number; quantumMs: number };
 }
 
 /** Messages from a CPU to CPU 0's host. */
@@ -302,8 +309,33 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 		enabled: init.jit, memory: () => memory, memory64: () => init.memory64, mirror: init.jitMirror,
 		log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 	});
+	// A remote CPU joins its node before the kernel runs here.
+	let remote: RemoteCpu | undefined;
+	if (init.remote) {
+		try {
+			const node = await KwNode.connect(init.remote.url, { client: `unkernel CPU ${cpu}` });
+			await node.join(init.remote.lease, init.remote.core);
+			remote = new RemoteCpu(memory, node, init.remote.core, {
+				quantumMs: init.remote.quantumMs,
+				log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
+			});
+		} catch (e) {
+			fatal(`cannot join kwnode core ${init.remote.core}: ${(e as Error)?.message ?? e}`);
+			return;
+		}
+	}
 	const unkernel: Record<string, unknown> = {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
+		// Remote CPUs (KW_REMOTE_CPUS): this CPU's user code runs on a kwnode core.
+		wasm_remote_cpu: (): number => (remote ? 1 : 0),
+		wasm_remote_run: new WebAssembly.Suspending((kcpu: bigint, regs: bigint) => {
+			if (exited) return never();
+			if (!remote) {
+				fatal("wasm_remote_run on a CPU that is not remote");
+				return never();
+			}
+			return remote.run(Number(kcpu), Number(regs));
+		}),
 		wasm_cpu_count: (): number => init.cpus,
 		wasm_cpu_start: (): number => -38, // ENOSYS: only CPU 0 starts CPUs
 		...jit.imports(),

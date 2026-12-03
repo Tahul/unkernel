@@ -79,6 +79,9 @@ pub fn build(b: *std.Build) void {
     const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod) });
     b.getInstallStep().dependOn(&b.addInstallArtifact(lib_native, .{ .dest_dir = .{ .override = .{ .custom = "lib/native" } } }).step);
 
+    // The kwnode wire protocol (node/src/proto.zig), for the harness's --remote.
+    const kwnode_proto = b.createModule(.{ .root_source_file = b.path("node/src/proto.zig"), .target = native, .optimize = optimize });
+
     // Test harness ("kernel" driving the C ABI only), native and wasm64.
     const harness_native = b.addExecutable(.{
         .name = "kwemu-harness",
@@ -86,7 +89,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/emu/harness_native.zig"),
             .target = native,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
+            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod }, .{ .name = "kwnode_proto", .module = kwnode_proto } },
         }),
     });
     harness_native.root_module.linkLibrary(lib_native);
@@ -156,6 +159,49 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(a64_classify);
+
+    // kwnode (node/): rents a machine's cores, memory and GPU to a guest;
+    // its remote cores run the native kwemu.
+    const kwnode_mod = b.createModule(.{
+        .root_source_file = b.path("node/src/main.zig"),
+        .target = native,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "kw_h", .module = kw_h_native }},
+    });
+    kwnode_mod.linkLibrary(lib_native);
+    const kwnode = b.addExecutable(.{ .name = "kwnode", .root_module = kwnode_mod });
+    b.installArtifact(kwnode);
+    const kwnode_unit = b.addTest(.{ .name = "kwnode-unit", .root_module = kwnode_mod });
+    const kwnode_e2e = b.addSystemCommand(&.{ "node", "--test" });
+    kwnode_e2e.addFileArg(b.path("test/kwnode.test.ts"));
+    kwnode_e2e.setEnvironmentVariable("KW_ZIG_OUT", b.getInstallPath(.prefix, ""));
+    kwnode_e2e.step.dependOn(b.getInstallStep());
+    kwnode_e2e.has_side_effects = true;
+    const kwnode_test = b.step("kwnode-test", "Run kwnode's unit tests and test/kwnode.test.ts (a loopback node, the harness on remote cores)");
+    kwnode_test.dependOn(&b.addRunArtifact(kwnode_unit).step);
+    kwnode_test.dependOn(&kwnode_e2e.step);
+    // kwemu's JIT harness on Wasmtime (the planned executor for x86 nodes):
+    // -Dwasmtime=DIR names an unpacked wasmtime-*-c-api release.
+    if (b.option([]const u8, "wasmtime", "Directory of a Wasmtime C API release: builds kwemu-wasmtime (default: none)")) |wt| {
+        const wt_h = b.addTranslateC(.{
+            .root_source_file = .{ .cwd_relative = b.fmt("{s}/include/wasmtime.h", .{wt}) },
+            .target = native,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        wt_h.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{wt}) });
+        const wt_mod = b.createModule(.{
+            .root_source_file = b.path("node/src/wasmtime_host.zig"),
+            .target = native,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "wasmtime", .module = wt_h.createModule() }},
+        });
+        wt_mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{wt}) });
+        wt_mod.addRPath(.{ .cwd_relative = b.fmt("{s}/lib", .{wt}) });
+        wt_mod.linkSystemLibrary("wasmtime", .{ .preferred_link_mode = .dynamic });
+        b.installArtifact(b.addExecutable(.{ .name = "kwemu-wasmtime", .root_module = wt_mod }));
+    }
 
     // ---- tests -------------------------------------------------------------------
     // A64 guests under kwemu (native and wasm64) against qemu-aarch64 (the

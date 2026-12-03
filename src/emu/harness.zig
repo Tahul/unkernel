@@ -32,6 +32,17 @@ pub const Host = struct {
     now_ns: *const fn () u64,
 };
 
+/// Remote cores (src/emu/harness_remote.zig, kwnode): `run` replaces
+/// kw_run; the machine reports every change a remote copy must see.
+pub const Remote = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque, m: *Machine, budget: u64) u32,
+    /// Mappings in [start, end) changed (unmap, mprotect, a new reservation).
+    invalidate: *const fn (ctx: *anyopaque, start: u64, end: u64) void,
+    /// The kernel wrote the user page at `va` (copy_to_user).
+    wrote: *const fn (ctx: *anyopaque, va: u64) void,
+};
+
 pub const Options = struct {
     /// Instructions per kw_run call (the "timer tick").
     slice: u64 = 2_000_000,
@@ -53,17 +64,17 @@ extern fn kw_debug_stats(cpu: *kw.struct_kw_cpu, out: *[11 + 192 + 2 + 192 + 40 
 /// Most argv + envp strings `load` takes.
 pub const max_args = 1024;
 
-const page: u64 = 4096;
+pub const page: u64 = 4096;
 const pa_base: u64 = 0x8000_0000;
 
-const pte_v: u64 = 1 << 0;
-const pte_r: u64 = 1 << 1;
-const pte_w: u64 = 1 << 2;
-const pte_x: u64 = 1 << 3;
-const pte_u: u64 = 1 << 4;
-const pte_a: u64 = 1 << 6;
-const pte_d: u64 = 1 << 7;
-const pte_resv: u64 = 1 << 8; // software: reserved, not yet populated
+pub const pte_v: u64 = 1 << 0;
+pub const pte_r: u64 = 1 << 1;
+pub const pte_w: u64 = 1 << 2;
+pub const pte_x: u64 = 1 << 3;
+pub const pte_u: u64 = 1 << 4;
+pub const pte_a: u64 = 1 << 6;
+pub const pte_d: u64 = 1 << 7;
+pub const pte_resv: u64 = 1 << 8; // software: reserved, not yet populated
 const prot_bits = pte_r | pte_w | pte_x;
 
 const stack_top: u64 = 0x3f_ffff_0000;
@@ -102,6 +113,7 @@ pub const Machine = struct {
     exit_code: ?u8 = null,
     rng: u64 = 0x9e37_79b9_7f4a_7c15,
     stats: Stats = .{},
+    remote: ?Remote = null,
 
     pub fn init(host: Host, opt: Options, mem: []align(4096) u8, cpu_block: *align(8) [kw.KW_CPU_SIZE]u8) Machine {
         var m: Machine = .{ .host = host, .opt = opt, .mem = mem, .cpu = @ptrCast(cpu_block) };
@@ -129,7 +141,7 @@ pub const Machine = struct {
         return pa;
     }
 
-    fn hostPtr(m: *Machine, pa: u64) [*]u8 {
+    pub fn hostPtr(m: *Machine, pa: u64) [*]u8 {
         return m.mem.ptr + @as(usize, @intCast(pa - pa_base));
     }
 
@@ -138,7 +150,7 @@ pub const Machine = struct {
     }
 
     /// Leaf PTE slot for `va`, creating intermediate tables if `create`.
-    fn slot(m: *Machine, va: u64, create: bool) ?*u64 {
+    pub fn slot(m: *Machine, va: u64, create: bool) ?*u64 {
         var t = m.root;
         var level: u6 = 3;
         while (level > 0) : (level -= 1) {
@@ -168,7 +180,12 @@ pub const Machine = struct {
                 s.* = (s.* & ~prot_bits) | protPte(prot);
             } else s.* = pte_resv | protPte(prot);
         }
+        m.flushRange(start, end);
+    }
+
+    fn flushRange(m: *Machine, start: u64, end: u64) void {
         kw.kw_flush_tlb_range(m.cpu, start, end);
+        if (m.remote) |r| r.invalidate(r.ctx, start, end);
     }
 
     fn unmap(m: *Machine, start: u64, end: u64) void {
@@ -176,7 +193,7 @@ pub const Machine = struct {
         while (va < end) : (va += page) {
             if (m.slot(va, false)) |s| s.* = 0; // frames leak; fine for tests
         }
-        kw.kw_flush_tlb_range(m.cpu, start, end);
+        m.flushRange(start, end);
     }
 
     fn protect(m: *Machine, start: u64, end: u64, prot: u64) void {
@@ -185,11 +202,11 @@ pub const Machine = struct {
             const s = m.slot(va, false) orelse continue;
             if (s.* & (pte_v | pte_resv) != 0) s.* = (s.* & ~prot_bits) | protPte(prot);
         }
-        kw.kw_flush_tlb_range(m.cpu, start, end);
+        m.flushRange(start, end);
     }
 
     /// Give a reserved page a frame. New PTEs have A=0, D=0.
-    fn populate(m: *Machine, s: *u64) void {
+    pub fn populate(m: *Machine, s: *u64) void {
         const frame = m.allocFrame();
         s.* = ((frame >> 12) << 10) | (s.* & prot_bits) | pte_v | pte_u;
         m.stats.demand_faults += 1;
@@ -213,6 +230,7 @@ pub const Machine = struct {
             const p = m.userPage(va + done) orelse return false;
             const n = @min(p.len, bytes.len - done);
             @memcpy(p[0..n], bytes[done..][0..n]);
+            if (m.remote) |r| r.wrote(r.ctx, (va + done) & ~(page - 1));
             done += n;
         }
         return true;
@@ -369,6 +387,7 @@ pub const Machine = struct {
 
     /// One kw_run (or reference) call with `budget`; returns the event kind.
     fn step(m: *Machine, budget: u64) u32 {
+        if (m.remote) |r| return r.run(r.ctx, m, budget);
         m.cpu.budget = budget;
         return if (m.opt.ref) kw_debug_run_ref(m.cpu, &m.regs) else kw.kw_run(m.cpu, &m.regs);
     }
@@ -471,7 +490,8 @@ pub const Machine = struct {
         const new = pte | pte_a | (if (access == kw.KW_ACCESS_WRITE) pte_d else 0);
         if (new == pte) {
             m.stats.spurious_faults += 1;
-            if (m.stats.spurious_faults > 1000) return m.die(11, "fault loop at 0x{x}", .{va});
+            // Remote cores fault on every page they do not hold yet.
+            if (m.stats.spurious_faults > 1000 and m.remote == null) return m.die(11, "fault loop at 0x{x}", .{va});
         } else m.stats.ad_faults += 1;
         s.* = new;
         kw.kw_flush_tlb_range(m.cpu, pg, pg + page);
