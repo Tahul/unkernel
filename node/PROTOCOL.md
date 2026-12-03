@@ -32,7 +32,7 @@ the bandwidth: tests on loopback see an internet link's costs.
 | 0x02 | OFFER | node | `u16 version, u16 cores, u32 flags, u64 ram, str name, str arch` |
 | 0x03 | LEASE | client | `u16 cores, u64 ram` (0 cores: the GPU alone) |
 | 0x04 | LEASED | node | `u32 id, u16 cores, u64 ram, u64 key, u64 swap` |
-| 0x08 | JOIN | client | `u32 id, u64 key, u16 core` |
+| 0x08 | JOIN | client | `u32 id, u64 key, u16 core` (0xffff: no core, the swap disk's connection) |
 | 0x09 | JOINED | node | `u16 core` |
 | 0x05 | ERROR | node | `u16 code, str message` |
 | 0x06 / 0x07 | PING / PONG | both | any bytes, echoed |
@@ -44,8 +44,9 @@ native kwemu executor, bit 3 the Wasmtime executor. ERROR codes: 1 version,
 
 A node has one lease at a time. The connection that leased holds it, and
 other connections join it as one core each (JOIN with the lease's id and
-key): one connection per remote CPU, so each CPU's thread has its own. The
-lease ends when the last of them closes. Of the leased memory, each core
+key): one connection per remote CPU, so each CPU's thread has its own (and one
+without a core for the swap disk, in the kernel's worker). The lease ends
+when the last of them closes. Of the leased memory, each core
 gets 256 MiB of page cache; the rest (`swap` in LEASED) is the swap store.
 
 ## Cores: RUN and EVENT
@@ -60,7 +61,9 @@ pages `u64 va, u8 perm, page` it installs (replacing its copy).
 - `pgd` names the address space (the node keeps one set of pages per pgd).
 - `quantum_ns`: after this long the node returns KW_EV_BUDGET (0: never),
   the kernel's tick on that CPU.
-- flags bit 0: drop every page of this address space first.
+- flags bit 0: drop every page of this address space first. Bit 1 (lazy):
+  at KW_EV_BUDGET keep the written pages here; they come with the next
+  other event or a SYNC.
 - `regs` is `struct kw_regs` (include/kw_emu.h).
 - perm: bit 0 R, 1 W, 2 X. A writable page is writable on the node; the
   node tracks its writes itself (the first one faults locally).
@@ -71,15 +74,20 @@ written since the last EVENT, as XOR against the copy the client has.
 `kind` and the fields are kw_run's (`enum kw_event_kind`), `icount` the
 instructions retired by this RUN. KW_EV_FAULT means the node lacks the
 page or may not access it: the client's kernel handles the fault, and the
-next RUN carries the page. The node ends a RUN early, as KW_EV_BUDGET,
-once 1024 pages are dirty.
+next RUN carries the page. Written pages that do not fit the EVENT come
+first in **DIRTY** frames (0x13, same channel: `u32 n, pages`, about
+4 MiB each).
 
 **INTERRUPT** (0x12, client, channel = core, no body): end the core's RUN
 now (KW_EV_INTERRUPT). One that arrives between runs is dropped: the client
 checks its CPU's pending interrupts before each RUN.
 
-One RUN at a time per core; the node runs each on its own thread, so
-INTERRUPT is read meanwhile.
+**SYNC** (0x14, client, channel = core, between runs): the pages written
+since the last write-back (lazy RUNs), as DIRTY frames and a **SYNCED**
+(0x15: `u32 n, pages`).
+
+One RUN at a time per core, on that core's executor thread, so INTERRUPT
+is read meanwhile.
 
 ## Pages
 
@@ -96,7 +104,7 @@ A page whose runs would be longer than 4096 bytes goes raw.
 
 ## Swap store
 
-On the leasing connection, channel 0, answered in order:
+On any connection of the lease, channel 0, answered in order:
 
 | Type | Name | Body |
 | --- | --- | --- |
@@ -118,7 +126,8 @@ it ends with the lease.
 | 0x22 | DATA | bytes |
 | 0x23 | CLOSE | none: no more data in this direction (a half-close) |
 
-The node connects each stream to its renderer (`gpu_vk`, `gpu_gl`) and
+The node connects each stream to its renderer (`gpu_vk`, `gpu_gl`:
+`tcp:HOST:PORT` or `unix:PATH`) and
 passes bytes both ways: the guest's ICD speaks vk/PROTOCOL.md and its vtest
 bridge the stream dialect of gl/bridge/README.md, unaware that the
 renderer is remote. Streams need a lease.

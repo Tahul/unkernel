@@ -327,7 +327,11 @@ export async function runCpu(init: CpuInit, port: CpuPort): Promise<void> {
 	const unkernel: Record<string, unknown> = {
 		wasm_init_flag: (): bigint => BigInt(init.initFlag),
 		// Remote CPUs (KW_REMOTE_CPUS): this CPU's user code runs on a kwnode core.
-		wasm_remote_cpu: (): number => (remote ? 1 : 0),
+		wasm_remote_cpu: (log: bigint): number => {
+			remote?.setLog(Number(log));
+			return remote ? 1 : 0;
+		},
+		wasm_remote_sync: new WebAssembly.Suspending(() => (exited ? never() : remote?.sync())),
 		wasm_remote_run: new WebAssembly.Suspending((kcpu: bigint, regs: bigint) => {
 			if (exited) return never();
 			if (!remote) {

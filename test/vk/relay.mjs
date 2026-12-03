@@ -11,7 +11,7 @@
 // Node and the page. Prints the renderer's log lines ("vk: ...") and the
 // page's errors.
 //
-//   node test/vk/relay.mjs [--port N] [--unix PATH] [--browser BIN] [--log FILE] [--quiet]
+//   node test/vk/relay.mjs [--port N] [--unix PATH] [--browser BIN] [--log FILE] [--quiet] [--gpu]
 //        [-- CMD ARGS...]
 //
 // Default port 10210 (0 picks one; the line "relay: listening on
@@ -66,6 +66,9 @@ const CHROME_DEFAULT = join(homedir(), ".cache/ms-playwright/chromium-1234/chrom
 /** The flags under which headless Chrome has a WebGPU adapter on this host (SwiftShader's Vulkan). */
 const WEBGPU_FLAGS = ["--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
 	"--enable-features=Vulkan,WebGPU", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--ignore-gpu-blocklist", "--disable-dev-shm-usage"];
+/** --gpu: the host's own Vulkan device (a kwnode's GPU, node/README.md) instead of SwiftShader. */
+const NATIVE_GPU_FLAGS = ["--headless", "--no-sandbox", "--disable-gpu-sandbox", "--enable-unsafe-webgpu",
+	"--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan", "--use-angle=vulkan", "--disable-vulkan-surface", "--ignore-gpu-blocklist", "--disable-dev-shm-usage"];
 const browser = opt("--browser", process.env.CHROME || CHROME_DEFAULT);
 const wasmFile = join(build, "vk/kwvk-naga.wasm");
 
@@ -254,7 +257,7 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const pageUrl = `http://127.0.0.1:${server.address().port}/`;
 
 const profile = mkdtempSync(join(tmpdir(), "kwvk-relay."));
-const chrome = spawn(browser, [...WEBGPU_FLAGS, "--no-first-run", `--user-data-dir=${profile}`, pageUrl], { stdio: ["ignore", "ignore", "pipe"] });
+const chrome = spawn(browser, [...(args.includes("--gpu") ? NATIVE_GPU_FLAGS : WEBGPU_FLAGS), "--no-first-run", `--user-data-dir=${profile}`, pageUrl], { stdio: ["ignore", "ignore", "pipe"] });
 let chromeErr = "";
 chrome.stderr.on("data", (d) => (chromeErr = (chromeErr + d).slice(-20000)));
 chrome.on("error", (e) => {

@@ -225,7 +225,13 @@ pub const Client = struct {
 
         const t0 = std.Io.Clock.awake.now(c.io).toNanoseconds();
         try c.conn.send(c.out.list.items);
-        const f = try c.conn.recv();
+        // DIRTY frames (a large write-back in parts) come before the EVENT.
+        var f = try c.conn.recv();
+        while ((try proto.header(f)).t == .dirty) {
+            var dc: proto.Cursor = .{ .buf = f[4..] };
+            try applyDirty(m, &dc, &c.stats);
+            f = try c.conn.recv();
+        }
         c.stats.wait_ns += @intCast(std.Io.Clock.awake.now(c.io).toNanoseconds() - t0);
         c.stats.round_trips += 1;
         try expect(f, .event);
@@ -237,6 +243,13 @@ pub const Client = struct {
         m.cpu.ev.insn = try cur.int(u64);
         m.cpu.icount += try cur.int(u64);
         @memcpy(std.mem.asBytes(&m.regs), try cur.take(proto.regs_size));
+        try applyDirty(m, &cur, &c.stats);
+        if (kind == kw.KW_EV_FAULT) c.fault_va = m.cpu.ev.addr & ~(page - 1);
+        return kind;
+    }
+
+    /// `u32 n, pages`: pages the node wrote, into home's frames.
+    fn applyDirty(m: *harness.Machine, cur: *proto.Cursor, stats: *Stats) !void {
         const n_dirty = try cur.int(u32);
         for (0..n_dirty) |_| {
             const va = try cur.int(u64);
@@ -249,9 +262,7 @@ pub const Client = struct {
             try cur.page(data);
             s.* |= harness.pte_a | harness.pte_d;
         }
-        c.stats.dirty_pages += n_dirty;
-        if (kind == kw.KW_EV_FAULT) c.fault_va = m.cpu.ev.addr & ~(page - 1);
-        return kind;
+        stats.dirty_pages += n_dirty;
     }
 
     pub fn printStats(c: *Client, m: *harness.Machine) void {

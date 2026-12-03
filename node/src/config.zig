@@ -16,7 +16,8 @@ pub const Config = struct {
     /// Where the node's Vulkan renderer listens, "tcp:HOST:PORT"
     /// (test/vk/relay.mjs on a headless Chromium with WebGPU).
     gpu_vk: []const u8 = "tcp:127.0.0.1:10210",
-    /// The vtest server for remote OpenGL, "tcp:HOST:PORT"; empty: no GL.
+    /// The vtest stream server for remote OpenGL (test/gl/stream-relay.js),
+    /// "tcp:HOST:PORT" or "unix:PATH"; empty: no GL.
     gpu_gl: []const u8 = "",
     listen: []const u8 = "0.0.0.0:7443",
     /// The secret every client presents in its hello; empty refuses all.

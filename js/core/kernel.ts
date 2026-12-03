@@ -1185,6 +1185,7 @@ export class Kernel {
 			wasm_cpu_start: (cpu: number, idle: bigint): number => k.startCpu(cpu, idle),
 			// Remote CPUs (KW_REMOTE_CPUS): CPU 0 is never one (cpu.ts serves the others).
 			wasm_remote_cpu: (): number => 0,
+			wasm_remote_sync: (): void => {},
 			wasm_remote_run: (): number => {
 				k.fatal("wasm_remote_run on CPU 0");
 				return 3;

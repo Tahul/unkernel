@@ -30,7 +30,13 @@ var lease: struct {
     ram: u64 = 0,
     sessions: u32 = 0,
     joined: [32]bool = @splat(false),
+    /// The swap store (BLK_*), any session of the lease may use it.
+    store: ?swap.Store = null,
 } = .{};
+/// Held around every use of lease.store.
+var store_mutex: std.Io.Mutex = .init;
+/// JOIN's core for a member without one (the swap disk's connection).
+const no_core: u16 = 0xffff;
 var lease_seq: u32 = 0;
 
 fn log(comptime fmt: []const u8, args: anytype) void {
@@ -41,9 +47,41 @@ fn log(comptime fmt: []const u8, args: anytype) void {
 
 const Machine = struct { cpus: usize, mem_total: u64, mem_available: u64 };
 
+/// A small procfs or cgroupfs file (their sizes read 0, so streamed).
+fn readSmall(gpa: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var buf: [4096]u8 = undefined;
+    var r = f.readerStreaming(io, &buf);
+    return r.interface.allocRemaining(gpa, .limited(1 << 16)) catch null;
+}
+
+/// What this machine can give: its CPUs and memory, within its cgroup's
+/// limits (cgroup v2 cpu.max, memory.max) when it runs in a container.
 fn probe(gpa: std.mem.Allocator) Machine {
     var m: Machine = .{ .cpus = std.Thread.getCpuCount() catch 1, .mem_total = 0, .mem_available = 0 };
-    const text = std.Io.Dir.cwd().readFileAlloc(io, "/proc/meminfo", gpa, .limited(1 << 16)) catch return m;
+    procMeminfo(gpa, &m);
+    {
+        if (readSmall(gpa, "/sys/fs/cgroup/memory.max")) |t| {
+            defer gpa.free(t);
+            if (std.fmt.parseInt(u64, std.mem.trim(u8, t, " \n"), 10)) |lim| {
+                if (m.mem_total == 0 or lim < m.mem_total) m.mem_total = lim;
+                if (m.mem_available == 0 or lim < m.mem_available) m.mem_available = lim;
+            } else |_| {}
+        }
+        if (readSmall(gpa, "/sys/fs/cgroup/cpu.max")) |t| {
+            defer gpa.free(t);
+            var it = std.mem.tokenizeAny(u8, t, " \n");
+            const quota = std.fmt.parseInt(u64, it.next() orelse "max", 10) catch 0;
+            const period = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
+            if (quota != 0 and period != 0) m.cpus = @max(1, @min(m.cpus, quota / period));
+        }
+    }
+    return m;
+}
+
+fn procMeminfo(gpa: std.mem.Allocator, m: *Machine) void {
+    const text = readSmall(gpa, "/proc/meminfo") orelse return;
     defer gpa.free(text);
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
@@ -57,7 +95,6 @@ fn probe(gpa: std.mem.Allocator) Machine {
         if (kb(line, "MemTotal:")) |v| m.mem_total = v;
         if (kb(line, "MemAvailable:")) |v| m.mem_available = v;
     }
-    return m;
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -153,13 +190,13 @@ const Session = struct {
     /// A joiner's core (released at its end).
     joined_core: ?u16 = null,
     cores: [32]?*exec.Core = @splat(null),
+    /// Each core's executor thread (started at its first RUN).
+    execs: [32]?*Exec = @splat(null),
     /// RUNs on executor threads now.
     inflight: std.atomic.Value(u32) = .init(0),
     busy: [32]bool = @splat(false),
     relays: std.AutoHashMapUnmanaged(u16, *Relay) = .empty,
     relay_mutex: std.Io.Mutex = .init,
-    /// The leasing session's swap store (BLK_*).
-    store: ?swap.Store = null,
 
     fn send(s: *Session, frame: []const u8) !void {
         s.send_mutex.lockUncancelable(io);
@@ -207,14 +244,22 @@ fn serve(gpa: std.mem.Allocator, stream: std.Io.net.Stream) void {
     // Stop the cores' runs and wait for their threads.
     for (s.cores) |c| if (c) |core| @atomicStore(u32, &core.irq, 1, .monotonic);
     while (s.inflight.load(.acquire) != 0) std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    for (s.execs) |e| if (e) |ex| ex.quit();
     for (s.cores) |c| if (c) |core| core.deinit();
-    if (s.store) |*st| st.deinit();
     if (s.leased) {
         lease_mutex.lockUncancelable(io);
-        if (s.joined_core) |jc| lease.joined[jc] = false;
+        if (s.joined_core) |jc| if (jc != no_core) {
+            lease.joined[jc] = false;
+        };
         lease.sessions -= 1;
         const ended = lease.sessions == 0;
-        if (ended) lease.active = false;
+        if (ended) {
+            lease.active = false;
+            store_mutex.lockUncancelable(io);
+            if (lease.store) |*st| st.deinit();
+            lease.store = null;
+            store_mutex.unlock(io);
+        }
         lease_mutex.unlock(io);
         if (ended) log("lease ended", .{});
     }
@@ -300,7 +345,11 @@ fn session(s: *Session) !void {
                 // The cores' page caches first; what is left is the swap store.
                 const cache = @min(s.leased_ram, @as(u64, cores) * proto.core_cache);
                 const swap_bytes = (s.leased_ram - cache) & ~@as(u64, proto.page_size - 1);
-                if (swap_bytes != 0) s.store = swap.Store.init(s.gpa, swap_bytes);
+                if (swap_bytes != 0) {
+                    store_mutex.lockUncancelable(io);
+                    lease.store = swap.Store.init(std.heap.page_allocator, swap_bytes);
+                    store_mutex.unlock(io);
+                }
                 log("lease {d}: {d} cores, {d} MiB ({d} MiB of it swap)", .{ id, cores, s.leased_ram >> 20, swap_bytes >> 20 });
                 try out.reset(.leased, 0);
                 try out.int(u32, id);
@@ -310,7 +359,7 @@ fn session(s: *Session) !void {
                 try out.int(u64, swap_bytes);
                 try s.send(out.list.items);
             },
-            .blk_read, .blk_write, .blk_discard => try blk(s, fh.t, body, &out),
+            .blk_read, .blk_write, .blk_discard => if (s.leased) try blk(s, fh.t, body, &out) else s.sendErr(.no_lease, 0, "lease first"),
             .join => {
                 var c: proto.Cursor = .{ .buf = body };
                 const id = try c.int(u32);
@@ -321,9 +370,10 @@ fn session(s: *Session) !void {
                     continue;
                 }
                 lease_mutex.lockUncancelable(io);
-                const ok = lease.active and lease.id == id and lease.key == key and core < lease.cores and !lease.joined[core];
+                const ok = lease.active and lease.id == id and lease.key == key and
+                    (core == no_core or (core < lease.cores and !lease.joined[core]));
                 if (ok) {
-                    lease.joined[core] = true;
+                    if (core != no_core) lease.joined[core] = true;
                     lease.sessions += 1;
                 }
                 const cores = lease.cores;
@@ -337,10 +387,21 @@ fn session(s: *Session) !void {
                 s.joined_core = core;
                 s.leased_cores = cores;
                 s.leased_ram = ram;
-                s.chan_lo = core;
-                s.chan_hi = core + 1;
+                s.chan_lo = if (core == no_core) 0 else core;
+                s.chan_hi = if (core == no_core) 0 else core + 1;
                 try out.reset(.joined, 0);
                 try out.int(u16, core);
+                try s.send(out.list.items);
+            },
+            .sync => {
+                // Between runs (the client's CPU is in its kernel): on this thread.
+                if (fh.chan < 32 and !s.busy[fh.chan]) if (s.cores[fh.chan]) |core| {
+                    try core.sync(&out, fh.chan, .{ .ctx = s, .send = sinkSend });
+                    try s.send(out.list.items);
+                    continue;
+                };
+                try out.reset(.synced, fh.chan);
+                try out.int(u32, 0);
                 try s.send(out.list.items);
             },
             .interrupt => {
@@ -367,17 +428,23 @@ fn session(s: *Session) !void {
                 // interrupt from before this RUN is stale (the client checks
                 // its CPU's pending word before it sends a RUN).
                 @atomicStore(u32, &core.irq, 0, .monotonic);
-                const copy = try s.gpa.dupe(u8, body);
+                const ex = s.execs[fh.chan] orelse blk: {
+                    const e = try s.gpa.create(Exec);
+                    e.* = .{ .s = s, .core = core, .chan = fh.chan };
+                    e.thread = std.Thread.spawn(.{}, Exec.loop, .{e}) catch |err| {
+                        s.gpa.destroy(e);
+                        s.sendErr(.unavailable, fh.chan, @errorName(err));
+                        continue;
+                    };
+                    s.execs[fh.chan] = e;
+                    break :blk e;
+                };
+                ex.body.clearRetainingCapacity();
+                try ex.body.appendSlice(s.gpa, body);
                 s.busy[fh.chan] = true;
                 _ = s.inflight.fetchAdd(1, .acq_rel);
-                const t = std.Thread.spawn(.{}, runCore, .{ s, core, fh.chan, copy }) catch |err| {
-                    s.busy[fh.chan] = false;
-                    _ = s.inflight.fetchSub(1, .acq_rel);
-                    s.gpa.free(copy);
-                    s.sendErr(.unavailable, fh.chan, @errorName(err));
-                    continue;
-                };
-                t.detach();
+                ex.state.store(1, .release);
+                io.futexWake(u32, &ex.state.raw, 1);
             },
             .open => if (s.leased) try openRelay(s, fh.chan, body) else s.sendErr(.no_lease, fh.chan, "lease first"),
             .data => {
@@ -407,7 +474,9 @@ fn blk(s: *Session, t: proto.Type, body: []const u8, out: *proto.Builder) !void 
     const id = try c.int(u32);
     const off = try c.int(u64);
     const len = try c.int(u32);
-    const st = if (s.store) |*x| x else {
+    store_mutex.lockUncancelable(io);
+    defer store_mutex.unlock(io);
+    const st = if (lease.store) |*x| x else {
         try out.reset(if (t == .blk_read) .blk_data else .blk_done, 0);
         try out.int(u32, id);
         try out.int(i32, -19); // ENODEV
@@ -440,20 +509,59 @@ fn blk(s: *Session, t: proto.Type, body: []const u8, out: *proto.Builder) !void 
     try s.send(out.list.items);
 }
 
-fn runCore(s: *Session, core: *exec.Core, chan: u16, body: []u8) void {
-    defer {
-        s.gpa.free(body);
-        s.busy[chan] = false;
-        _ = s.inflight.fetchSub(1, .acq_rel);
+/// A core's executor: one thread for all its RUNs (a thread per RUN cost
+/// more than the run itself for a syscall), woken through `state`.
+const Exec = struct {
+    s: *Session,
+    core: *exec.Core,
+    chan: u16,
+    body: std.ArrayList(u8) = .empty,
+    /// 0 idle, 1 a RUN in `body`, 2 quit.
+    state: std.atomic.Value(u32) = .init(0),
+    thread: ?std.Thread = null,
+
+    fn loop(e: *Exec) void {
+        var out = proto.Builder.init(e.s.gpa, .event, e.chan) catch return;
+        defer out.deinit();
+        while (true) {
+            var st = e.state.load(.acquire);
+            while (st == 0) {
+                io.futexWaitUncancelable(u32, &e.state.raw, 0);
+                st = e.state.load(.acquire);
+            }
+            if (st == 2) return;
+            e.runOne(&out);
+        }
     }
-    var out = proto.Builder.init(s.gpa, .event, chan) catch return;
-    defer out.deinit();
-    core.run(io, body, &out, chan) catch |e| {
-        log("run: {s}", .{@errorName(e)});
-        s.sendErr(.unavailable, chan, @errorName(e));
-        return;
-    };
-    s.send(out.list.items) catch {};
+
+    fn runOne(e: *Exec, out: *proto.Builder) void {
+        const s = e.s;
+        defer _ = s.inflight.fetchSub(1, .acq_rel);
+        const r = e.core.run(io, e.body.items, out, e.chan, .{ .ctx = s, .send = sinkSend });
+        // Idle before the answer: the client sends its next RUN as soon as it
+        // has it, and that RUN's dispatch must not be undone here.
+        e.state.store(0, .release);
+        @atomicStore(bool, &s.busy[e.chan], false, .release);
+        r catch |err| {
+            log("run: {s}", .{@errorName(err)});
+            s.sendErr(.unavailable, e.chan, @errorName(err));
+            return;
+        };
+        s.send(out.list.items) catch {};
+    }
+
+    fn quit(e: *Exec) void {
+        e.state.store(2, .release);
+        io.futexWake(u32, &e.state.raw, 1);
+        if (e.thread) |th| th.join();
+        e.body.deinit(e.s.gpa);
+        e.s.gpa.destroy(e);
+    }
+};
+
+fn sinkSend(ctx: *anyopaque, frame: []const u8) anyerror!void {
+    const s: *Session = @ptrCast(@alignCast(ctx));
+    try s.send(frame);
 }
 
 fn randomKey() u64 {
@@ -518,10 +626,16 @@ fn openRelay(s: *Session, chan: u16, body: []const u8) !void {
         .gl => if (cfg.gpu) cfg.gpu_gl else "",
         _ => "",
     };
-    const hp = config.splitHostPort(target) orelse return s.sendErr(.unavailable, chan, "this node offers no such GPU stream");
-    const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return s.sendErr(.unavailable, chan, "bad GPU address");
-    const stream = addr.connect(io, .{ .mode = .stream }) catch return s.sendErr(.unavailable, chan, "the GPU renderer is not running");
-    proto.setNoDelay(stream);
+    const stream = if (std.mem.startsWith(u8, target, "unix:")) blk: {
+        const ua = std.Io.net.UnixAddress.init(target[5..]) catch return s.sendErr(.unavailable, chan, "bad GPU socket path");
+        break :blk ua.connect(io) catch return s.sendErr(.unavailable, chan, "the GPU renderer is not running");
+    } else blk: {
+        const hp = config.splitHostPort(target) orelse return s.sendErr(.unavailable, chan, "this node offers no such GPU stream");
+        const addr = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return s.sendErr(.unavailable, chan, "bad GPU address");
+        const st = addr.connect(io, .{ .mode = .stream }) catch return s.sendErr(.unavailable, chan, "the GPU renderer is not running");
+        proto.setNoDelay(st);
+        break :blk st;
+    };
     const relay = try s.gpa.create(Relay);
     relay.* = .{ .stream = stream, .writer = undefined };
     relay.writer = stream.writer(io, &relay.wbuf);

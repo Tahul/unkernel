@@ -15,7 +15,7 @@ export const KWNODE_VERSION = 1;
 
 const T = {
 	hello: 0x01, offer: 0x02, lease: 0x03, leased: 0x04, err: 0x05, ping: 0x06, pong: 0x07, join: 0x08, joined: 0x09,
-	run: 0x10, event: 0x11, interrupt: 0x12,
+	run: 0x10, event: 0x11, interrupt: 0x12, dirty: 0x13, sync: 0x14, synced: 0x15,
 	blkRead: 0x30, blkData: 0x31, blkWrite: 0x32, blkDone: 0x33, blkDiscard: 0x34,
 	open: 0x20, opened: 0x21, data: 0x22, close: 0x23,
 } as const;
@@ -165,6 +165,8 @@ export class KwNode {
 	#waiters: { types: number[]; resolve: (f: Uint8Array) => void; reject: (e: Error) => void }[] = [];
 	#streams = new Map<number, { push: (b: Uint8Array) => void; end: () => void; opened?: (err?: Error) => void }>();
 	#nextChan = FIRST_STREAM;
+	/** DIRTY frames of a core's RUN or SYNC in progress. */
+	#dirty = new Map<number, (f: Uint8Array) => void>();
 	#net: ReturnType<typeof parseNet>;
 	#sendChain: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -282,6 +284,10 @@ export class KwNode {
 			else if (t === T.close) s.end();
 			return;
 		}
+		if (t === T.dirty) {
+			this.#dirty.get(chan)?.(f);
+			return;
+		}
 		const i = this.#waiters.findIndex((w) => w.types.includes(t) || t === T.err);
 		if (i < 0) return;
 		const [w] = this.#waiters.splice(i, 1);
@@ -319,9 +325,17 @@ export class KwNode {
 		await this.#request(w.bytes(), [T.joined]);
 	}
 
-	/** @internal A RUN frame (built by kwnode-cpu.ts) and its EVENT. */
-	run(frame: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
-		return this.#request(frame, [T.event]);
+	/** @internal A RUN frame (built by kwnode-cpu.ts) and its EVENT; `dirty` gets the DIRTY frames before it. */
+	run(frame: Uint8Array<ArrayBuffer>, dirty: (f: Uint8Array) => void): Promise<Uint8Array> {
+		const chan = frame[2]! | (frame[3]! << 8);
+		this.#dirty.set(chan, dirty);
+		return this.#request(frame, [T.event]).finally(() => this.#dirty.delete(chan));
+	}
+
+	/** @internal SYNC core `chan`: its SYNCED (`u32 n, pages` after the header); the DIRTY frames go to `dirty`. */
+	sync(chan: number, dirty?: (f: Uint8Array) => void): Promise<Uint8Array> {
+		if (dirty) this.#dirty.set(chan, dirty);
+		return this.#request(new Writer(T.sync, chan).bytes(), [T.synced]).finally(() => this.#dirty.delete(chan));
 	}
 
 	#blkId = 0;
