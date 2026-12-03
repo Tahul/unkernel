@@ -13,6 +13,7 @@ import { GL_FORWARDER, GL_PORT } from "./gl.ts";
 import { KwNode } from "./kwnode.ts";
 import { guestRun } from "./mounts.ts";
 import { VK_PORT } from "./vk.ts";
+import type { HostCommand } from "./commands.ts";
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 
 export interface RemoteGpuOptions {
@@ -67,17 +68,36 @@ export function serveRemoteGpu(vsock: Vsock, node: KwNode, opts: RemoteGpuOption
 	};
 }
 
-/** createKernel's `nodes`: connects to each, leases its GPU and serves the guest's GPU ports from it. */
-export function startNodes(urls: readonly string[], vsock: Vsock | undefined, local: { vk: boolean; gl: boolean }, log: (msg: string) => void, connected?: RemoteCores): { close(): void; ready: Promise<KwNode[]> } {
+/**
+ * A kwnode for createKernel's `nodes`: its URL, or the URL, how many of its
+ * cores to use (0: none; default nodeCores, else all it offers) and whether
+ * to use its GPU (default true): guest Vulkan and GL where the guest has no
+ * local renderer, and its nvidia-smi as the guest's `nvidia-smi` command.
+ */
+export type NodeSpec = string | { url: string; cores?: number; gpu?: boolean };
+
+export const nodeUrl = (n: NodeSpec): string => (typeof n === "string" ? n : n.url);
+
+/**
+ * createKernel's `nodes`: connects to each, leases its GPU and serves the
+ * guest's GPU ports from it, and the first one's nvidia-smi as the guest's
+ * `nvidia-smi` (`addCommand`: the instance's), skipping the GPU of a node
+ * whose spec says gpu: false.
+ */
+export function startNodes(specs: readonly NodeSpec[], vsock: Vsock | undefined, local: { vk: boolean; gl: boolean }, log: (msg: string) => void, connected: readonly RemoteCores[] = [],
+	addCommand?: (name: string, handler: HostCommand) => Promise<void>): { close(): void; ready: Promise<KwNode[]> } {
 	const nodes: KwNode[] = [];
 	const served: { close(): void }[] = [];
 	let closed = false;
+	let smi = false;
 	const ready = (async () => {
-		for (const url of urls) {
+		for (const spec of specs) {
+			const url = nodeUrl(spec);
+			const gpu = typeof spec === "string" || spec.gpu !== false;
 			let node: KwNode;
-			const mine = connected?.url === url;
+			const mine = connected.find((c) => c.url === url);
 			try {
-				node = mine ? connected.node : await KwNode.connect(url, { client: "unkernel" });
+				node = mine ? mine.node : await KwNode.connect(url, { client: "unkernel" });
 			} catch (e) {
 				log(`[host] kwnode ${redact(url)}: ${(e as Error).message}`);
 				continue;
@@ -90,13 +110,19 @@ export function startNodes(urls: readonly string[], vsock: Vsock | undefined, lo
 			const o = node.offer;
 			if (!mine) {
 				log(describeNode(node, await node.ping()));
-				if (o.cores) log(`[host] kwnode ${o.name}: its cores are not used (cpus: 1, nodeCores: 0, a UP kernel, or another node has them); using its GPU only`);
+				if (o.cores) log(`[host] kwnode ${o.name}: its cores are not used (cpus: 1, 0 cores asked, a UP kernel, or MAX_CPUS reached); using its GPU only`);
 			}
 			// One node serves each GPU port: the first that offers it, unless the guest has a local renderer.
-			const vk = o.gpuVk && !local.vk;
-			const gl = o.gpuGl && !local.gl;
+			const vk = gpu && o.gpuVk && !local.vk;
+			const gl = gpu && o.gpuGl && !local.gl;
 			local.vk ||= vk;
 			local.gl ||= gl;
+			if (gpu && o.gpuSmi && !smi && addCommand) {
+				smi = true;
+				addCommand("nvidia-smi", nvidiaSmi(node)).then(
+					() => log(`[host] nvidia-smi: kwnode ${o.name}'s, read-only`),
+					(e) => log(`[host] nvidia-smi: ${(e as Error).message}`));
+			}
 			if (!vsock || (!vk && !gl)) continue;
 			try {
 				if (!node.lease_) await node.lease({ cores: 0 });
@@ -115,6 +141,60 @@ export function startNodes(urls: readonly string[], vsock: Vsock | undefined, lo
 			for (const s of served) s.close();
 			for (const n of nodes) n.close();
 		},
+	};
+}
+
+/**
+ * The guest's `nvidia-smi` (a host command, commands.ts): the node's own,
+ * through its relay (node/smi-relay.mjs, which allows only the flags that
+ * query). Its output and exit status are the node's run's.
+ */
+function nvidiaSmi(node: KwNode): HostCommand {
+	return async (c) => {
+		const s = await node.openStream("smi");
+		const enc = new TextEncoder();
+		const parts = c.args.map((a) => enc.encode(a));
+		const head = new Uint8Array(4 + parts.reduce((n, p) => n + 4 + p.length, 0));
+		const dv = new DataView(head.buffer);
+		dv.setUint32(0, parts.length, true);
+		let o = 4;
+		for (const p of parts) {
+			dv.setUint32(o, p.length, true);
+			head.set(p, o + 4);
+			o += 4 + p.length;
+		}
+		const w = s.writable.getWriter();
+		await w.write(head);
+		// The guest process gone (Ctrl-C on -l): the half-close stops the node's run.
+		const onAbort = () => void w.close().catch(() => {});
+		c.signal.addEventListener("abort", onAbort, { once: true });
+		const out = c.stdout.getWriter(), err = c.stderr.getWriter();
+		let buf = new Uint8Array(0);
+		let status = 1;
+		try {
+			for await (const chunk of s.readable as unknown as AsyncIterable<Uint8Array>) {
+				const all = new Uint8Array(buf.length + chunk.length);
+				all.set(buf);
+				all.set(chunk, buf.length);
+				let p = 0;
+				while (all.length - p >= 5) {
+					const len = new DataView(all.buffer, all.byteOffset + p + 1, 4).getUint32(0, true);
+					if (all.length - p < 5 + len) break;
+					const type = all[p]!, data = all.slice(p + 5, p + 5 + len);
+					if (type === 1) await out.write(data);
+					else if (type === 2) await err.write(data);
+					else if (type === 3 && len === 4) status = new DataView(data.buffer).getInt32(0, true);
+					p += 5 + len;
+				}
+				buf = all.slice(p);
+			}
+		} finally {
+			c.signal.removeEventListener("abort", onAbort);
+			out.releaseLock();
+			err.releaseLock();
+			s.close();
+		}
+		return { exitCode: status & 255 };
 	};
 }
 
@@ -159,12 +239,20 @@ export interface RemoteCores {
 }
 
 /**
- * Leases the cores of the first node in `urls` that offers any, at most
- * `want` (all it offers by default) and as many as MAX_CPUS leaves next
- * to `local` CPUs; undefined if none could be leased.
+ * Leases the cores of each node in `nodes` that offers any, in order: at
+ * most its spec's `cores`, else `want`, else all it offers, and as many as
+ * MAX_CPUS leaves. Each node's CPUs follow the `local` ones and the earlier
+ * nodes'. With its cores, a node's share of its free memory: its page
+ * caches and the swap store (another guest may lease the rest). Nodes that
+ * cannot be reached or leased are skipped with a log line.
  */
-export async function leaseRemoteCores(urls: readonly string[], local: number, want: number | undefined, log: (msg: string) => void): Promise<RemoteCores | undefined> {
-	for (const url of urls) {
+export async function leaseRemoteCores(nodes: readonly NodeSpec[], local: number, want: number | undefined, log: (msg: string) => void): Promise<RemoteCores[]> {
+	const out: RemoteCores[] = [];
+	let next = local;
+	for (const spec of nodes) {
+		const url = nodeUrl(spec);
+		const asked = typeof spec === "string" ? want : spec.cores ?? want;
+		if (asked === 0 || next >= MAX_CPUS) continue;
 		let node: KwNode;
 		try {
 			node = await KwNode.connect(url, { client: "unkernel" });
@@ -174,24 +262,27 @@ export async function leaseRemoteCores(urls: readonly string[], local: number, w
 		}
 		const rtt = await node.ping();
 		log(describeNode(node, rtt));
-		const cores = Math.min(node.offer.cores, want ?? node.offer.cores, MAX_CPUS - local);
+		const o = node.offer;
+		const cores = Math.min(o.cores, asked ?? o.cores, MAX_CPUS - next);
 		if (cores < 1) {
+			if (!o.cores) log(`[host] kwnode ${o.name}: no cores free (other guests lease them)`);
 			node.close();
 			continue;
 		}
 		try {
-			// The memory: each core's page cache on the node.
-			await node.lease({ cores, ramBytes: node.offer.ramBytes });
+			// The memory: this many cores' share of what is free, page-aligned.
+			await node.lease({ cores, ramBytes: Math.floor(o.ramBytes * cores / o.cores / 4096) * 4096 });
 		} catch (e) {
-			log(`[host] kwnode ${node.offer.name}: ${(e as Error).message}`);
+			log(`[host] kwnode ${o.name}: ${(e as Error).message}`);
 			node.close();
 			continue;
 		}
 		const quantumMs = Math.max(20, Math.ceil(rtt * 4));
-		log(`[host] kwnode ${node.offer.name}: CPUs ${local}-${local + cores - 1} are its cores (isolated: taskset or numactl puts work there; ${quantumMs} ms ticks)`);
-		return { url, node, first: local, cores, quantumMs };
+		log(`[host] kwnode ${o.name}: CPUs ${next}-${next + cores - 1} are its cores (isolated: taskset or numactl puts work there; ${quantumMs} ms ticks)`);
+		out.push({ url, node, first: next, cores, quantumMs });
+		next += cores;
 	}
-	return undefined;
+	return out;
 }
 
 /**

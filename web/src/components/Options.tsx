@@ -3,7 +3,7 @@
 // The Options: one control per setting (config.ts) except ?simulate and
 // ?showcase, in groups that Settings (Settings.tsx) shows in its sections:
 // MachineOptions (CPUs, memory, swap, worker thread, JIT, verbose boot,
-// kernel command line), DistroOptions (distro, safe mode), StorageOptions (data disk),
+// kernel command line, resource machine), DistroOptions (distro, safe mode), StorageOptions (data disk),
 // NetworkOptions (Wisp), DisplayOptions (display, guest GL, guest Vulkan, sound) and
 // SessionOptions (suspend in the background, ask before closing); Tailscale's
 // are TailscaleSettings.tsx, on this file's controls. Reboot saves them in
@@ -29,7 +29,7 @@
 // values nextSettings() reads.
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { AUTO_SUSPEND_CHOICES, autoSuspendLabel } from "../autosuspend.ts";
-import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, GL_DISTROS, VK_DISTROS, ZRAM_AUTO_MAX_MIB, swapDefault, swapFileMiB } from "../config.ts";
+import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, formatNodes, GL_DISTROS, parseNodes, VK_DISTROS, type NodeEntry, ZRAM_AUTO_MAX_MIB, swapDefault, swapFileMiB } from "../config.ts";
 import { capitalize } from "../format.ts";
 import { KW } from "../kw.ts";
 import { useStore, type Options as Opts } from "../store.ts";
@@ -261,7 +261,50 @@ export function MachineOptions() {
 				<input id="opt-append" name="append" type="text" autoCapitalize="off" autoComplete="off" spellCheck={false} placeholder={DEFAULT_CMDLINE}
 					value={o.append} onChange={onField} onKeyDown={enter} className="field h-8 px-2.5 text-[12.5px]" />
 			</Field>
+			<ResourceMachines />
 		</OptionsForm>
+	);
+}
+
+/**
+ * Resource machines (node=, config.ts): kwnodes, each a URL, how many of its cores (empty: all it has free)
+ * and whether its GPU renders guest Vulkan (and answers nvidia-smi) instead of this browser.
+ * The rows are this component's (a new one is blank until its URL is typed); each change is the store's node option.
+ */
+function ResourceMachines() {
+	const cfg = KW.config;
+	const o = useStore((s) => s.options);
+	const [rows, setRows] = useState<NodeEntry[]>(() => parseNodes(o.node));
+	const update = (next: NodeEntry[]) => {
+		setRows(next);
+		KW.ui!.setOption("node", formatNodes(next));
+	};
+	const edit = (i: number, part: Partial<NodeEntry>) => update(rows.map((r, j) => (j === i ? { ...r, ...part } : r)));
+	const field = "field h-8 px-2.5 text-[12.5px]";
+	return (
+		<fieldset className="flex flex-col gap-1.5" aria-describedby="opt-node-note">
+			<legend className="mb-1.5 text-[11.5px] text-faint">Resource machines</legend>
+			{rows.map((r, i) => (
+				<div key={i} className="grid grid-cols-[minmax(0,1fr)_5.5rem_auto_auto] items-center gap-x-2">
+					<input id={`opt-node-${i}`} aria-label={`Resource machine ${i + 1}`} type="text" inputMode="url" autoCapitalize="off" autoComplete="off" spellCheck={false}
+						placeholder="ws://host:7443/#token=…" value={r.url} onChange={(e) => edit(i, { url: e.target.value })} onKeyDown={enter} className={field} />
+					<input id={`opt-node-cores-${i}`} aria-label={`Cores of resource machine ${i + 1}`} type="text" inputMode="numeric" autoComplete="off"
+						placeholder="all cores" value={r.cores} onChange={(e) => edit(i, { cores: e.target.value.replace(/\D/g, "") })} onKeyDown={enter} className={field} />
+					<label className="flex items-center gap-1.5 text-[12.5px]" title="Its GPU renders guest Vulkan instead of this browser's WebGPU, and its nvidia-smi is the guest's (read-only)">
+						<input id={`opt-node-gpu-${i}`} type="checkbox" checked={r.gpu} onChange={(e) => edit(i, { gpu: e.target.checked })} />
+						GPU
+					</label>
+					<button type="button" className="btn btn-sm" aria-label={`Remove resource machine ${i + 1}`} onClick={() => update(rows.filter((_, j) => j !== i))}>Remove</button>
+				</div>
+			))}
+			<div>
+				<button id="opt-node-add" type="button" className="btn btn-sm" onClick={() => setRows([...rows, { url: "", cores: "", gpu: false }])}>Add a machine</button>
+			</div>
+			<small id="opt-node-note" className={`text-[11.5px] ${cfg.node && cfg.nodeWhy ? "text-err" : "text-faint"}`}>
+				{cfg.node && cfg.nodeWhy ? `This boot: ${cfg.nodeWhy}.`
+					: "kwnodes (node/README.md): their cores as CPUs after these, in order (taskset runs work there), their memory as swap. GPU: the first ticked machine with one renders guest Vulkan instead of this browser, and its nvidia-smi is the guest's. They see what runs there; each one's allow_origins must list this page."}
+			</small>
+		</fieldset>
 	);
 }
 

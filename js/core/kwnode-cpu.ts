@@ -356,24 +356,35 @@ export class RemoteCpu {
 		// The mm runs on other CPUs too: no copies kept across runs, writes
 		// home at every event and at least every 2 ms (node/README.md).
 		const shared = L !== 0 && dv.getUint32(L + LOG_SHARED, true) !== 0;
-		let all = false;
 		let gen = this.#gen;
 		let moved = -1n;
-		const written = new Set<number>();
-		const ranges: [number, number][] = [];
+		// The log is in order: a write or a flush belongs to the mm that ran when
+		// it was logged, and a switch (2) comes between one mm's and the next's.
+		// What belongs to an mm that no longer runs here is checked at its next run.
+		const byGen = new Map<bigint, { all: boolean; written: Set<number>; ranges: [number, number][] }>();
+		const bucket = (g: bigint) => {
+			let b = byGen.get(g);
+			if (!b) byGen.set(g, b = { all: false, written: new Set(), ranges: [] });
+			return b;
+		};
 		for (let i = 0; i < Math.min(nLog, LOG_ENTRIES); i++) {
 			const s = Number(dv.getBigUint64(L + LOG_E + i * 16, true)), e = dv.getBigUint64(L + LOG_E + 8 + i * 16, true);
-			if (!e) all = true;
+			if (!e) bucket(gen).all = true;
 			else if (s === 2) gen = e;
 			else if (s === 4) moved = e;
-			else if (s % 2) written.add(s - 1);
-			else ranges.push([s, Number(e)]);
+			else if (s % 2) bucket(gen).written.add(s - 1);
+			else bucket(gen).ranges.push([s, Number(e)]);
 		}
 		if (L) {
 			dv.setUint32(L, 0, true);
 			dv.setUint32(L + 4, 0, true);
 		}
 		if (!L) gen = pgd; // no log: the page table it is
+		const mine = byGen.get(gen) ?? { all: false, written: new Set<number>(), ranges: [] };
+		byGen.delete(gen);
+		let all = mine.all;
+		const written = mine.written;
+		const ranges = mine.ranges;
 		// Pages the kernel wrote through ptrace or /proc/PID/mem, on any CPU.
 		const wrote: [bigint, number][] = [];
 		const W = L ? Number(dv.getBigUint64(L + LOG_WLOG, true)) : 0;
@@ -400,6 +411,14 @@ export class RemoteCpu {
 			while (this.#spaces.size > 64) this.#spaces.delete(this.#spaces.keys().next().value!);
 			this.#gen = gen;
 			this.#heldPgd = pgd;
+		}
+		// Another mm's writes and flushes logged here before the switch: each page
+		// of it the node may hold is checked (bytes and mapping) when it runs again.
+		for (const [g, b] of byGen) {
+			const sp = this.#spaces.get(g);
+			if (!sp) continue;
+			for (const va of b.written) sp.wrote.add(va);
+			for (const va of sp.held.keys()) if (b.all || b.ranges.some(([s, e]) => va + PAGE > s && va < e)) sp.wrote.add(va);
 		}
 		// Written through ptrace: this mm's pages go again, another's are forgotten.
 		for (const [g, va] of wrote) {

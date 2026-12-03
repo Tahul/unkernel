@@ -8,7 +8,7 @@
 // The system apps' windows (Settings, System) are sysapps.ts's.
 import { flushSync } from "react-dom";
 import { RESUME_AUTO, RESUME_BY_HAND, RESUME_FRESH, allowLeave, resumeAskedFor, resumeRequestKind, type ResumeRequest } from "./autosuspend.ts";
-import { DATA_SIZE_DEFAULT, DEFAULT_CMDLINE, DEFAULT_DISTRO, SETTING_NAMES, glDefault, saveSettings, swapDefault, type Config } from "./config.ts";
+import { DATA_SIZE_DEFAULT, DEFAULT_CMDLINE, DEFAULT_DISTRO, SETTING_NAMES, formatNodes, glDefault, parseNodes, saveSettings, swapDefault, type Config } from "./config.ts";
 import { KW, type KWError } from "./kw.ts";
 import { store } from "./prefs.ts";
 import { initStore, isRunning, isUp, phase, type Ask, type PadLayout, type CheckResult, type Options, type Phase, type State, type SuspendStep, type UiState } from "./store.ts";
@@ -160,6 +160,7 @@ export function createUi(cfg: Config) {
 		tsserver: cfg.tsServer,
 		tsserverkey: cfg.tsServerKey,
 		tshost: cfg.tsHost,
+		node: cfg.node,
 		tsauthkey: "", // never shown: a saved one stays (tailscale.ts)
 		tsexit: savedExitNode(cfg.tsServer), // no setting either: kept per login server (tailscale.ts)
 	};
@@ -697,6 +698,7 @@ export function createUi(cfg: Config) {
 		set("tsserver", o.tsserver.trim().replace(/\/+$/, "") || null);
 		set("tsserverkey", o.tsserverkey.trim() || null);
 		set("tshost", o.tshost.trim() || null);
+		set("node", formatNodes(parseNodes(o.node)) || null);
 		return Object.fromEntries([...p].sort(([a], [b]) => a.localeCompare(b)));
 	}
 	/** The options differ from the settings this load booted with (the Reboot button says so). */

@@ -460,7 +460,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				jit: spec.jit,
 				aslr: spec.aslr,
 				cpus: spec.cpus,
-				remoteLease: spec.remoteLease,
+				remoteLeases: spec.remoteLeases,
 				consoleRing: spec.console,
 				flushOutput: flush,
 				consoleSize: spec.consoleSize,

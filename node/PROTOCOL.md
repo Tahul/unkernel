@@ -29,8 +29,8 @@ the bandwidth: tests on loopback see an internet link's costs.
 | Type | Name | Direction | Body |
 | --- | --- | --- | --- |
 | 0x01 | HELLO | client | `u16 version, str token, str client` |
-| 0x02 | OFFER | node | `u16 version, u16 cores, u32 flags, u64 ram, str name, str arch` |
-| 0x03 | LEASE | client | `u16 cores, u64 ram` (0 cores: the GPU alone) |
+| 0x02 | OFFER | node | `u16 version, u16 cores, u32 flags, u64 ram, str name, str arch` (the cores and ram no lease holds) |
+| 0x03 | LEASE | client | `u16 cores, u64 ram` (0 cores: the GPU alone; 0 ram with cores: all that is free) |
 | 0x04 | LEASED | node | `u32 id, u16 cores, u64 ram, u64 key, u64 swap` |
 | 0x08 | JOIN | client | `u32 id, u64 key, u16 core` (0xffff: no core, the swap disk's connection) |
 | 0x09 | JOINED | node | `u16 core` |
@@ -38,11 +38,12 @@ the bandwidth: tests on loopback see an internet link's costs.
 | 0x06 / 0x07 | PING / PONG | both | any bytes, echoed |
 
 OFFER flags: bit 0 Vulkan renderer, bit 1 vtest (GL) renderer, bit 2 the
-native kwemu executor, bit 3 the Wasmtime executor. ERROR codes: 1 version,
-2 token, 3 busy (leased to someone else), 4 more than offered, 5 protocol,
+native kwemu executor, bit 3 the Wasmtime executor, bit 4 nvidia-smi. ERROR codes: 1 version,
+2 token, 3 busy (other leases hold what was asked, or too many leases), 4 more than the node has, 5 protocol,
 6 no lease (or no such core), 7 unavailable.
 
-A node has one lease at a time. The connection that leased holds it, and
+A node holds several leases at once (one per guest), within its `cores` and
+`ram` in total; OFFER tells what is free at the hello. The connection that leased holds its lease, and
 other connections join it as one core each (JOIN with the lease's id and
 key): one connection per remote CPU, so each CPU's thread has its own (and one
 without a core for the swap disk, in the kernel's worker). The lease ends
@@ -121,12 +122,13 @@ it ends with the lease.
 
 | Type | Name | Body |
 | --- | --- | --- |
-| 0x20 | OPEN | `u8 kind` (1 Vulkan, 2 vtest), on a new channel from 0x100 |
+| 0x20 | OPEN | `u8 kind` (1 Vulkan, 2 vtest, 3 nvidia-smi), on a new channel from 0x100 |
 | 0x21 | OPENED | none |
 | 0x22 | DATA | bytes |
 | 0x23 | CLOSE | none: no more data in this direction (a half-close) |
 
-The node connects each stream to its renderer (`gpu_vk`, `gpu_gl`:
+The node connects each stream to its renderer (`gpu_vk`, `gpu_gl`, or
+for nvidia-smi `gpu_smi`, node/smi-relay.mjs, which documents its framing:
 `tcp:HOST:PORT` or `unix:PATH`) and
 passes bytes both ways: the guest's ICD speaks vk/PROTOCOL.md and its vtest
 bridge the stream dialect of gl/bridge/README.md, unaware that the

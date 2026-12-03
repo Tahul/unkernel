@@ -20,6 +20,7 @@ ram   = "16G"              # page caches (256 MiB per core), the rest as swap
 gpu   = true               # serve gpu_vk (and gpu_gl) to guests
 gpu_vk = "tcp:127.0.0.1:10210"        # node test/vk/relay.mjs --gpu
 gpu_gl = "unix:/run/kwnode/gl.sock"   # test/gl/stream-relay.js; empty: no GL
+gpu_smi = "tcp:127.0.0.1:10212"       # node smi-relay.mjs: the guest's nvidia-smi, read-only; empty: none
 listen = "0.0.0.0:7443"
 token  = "change-me"       # required; clients present it in their hello
 allow_origins = ["https://unkernel.example"]   # browsers' Origin ("*": any)
@@ -30,7 +31,9 @@ kwnode refuses a config that asks for more cores or memory than the machine
 gives (its CPUs and memory, within its cgroup's `cpu.max` and `memory.max`
 in a container), or has no token. It serves WebSocket (`ws://`; put TLS in
 front, e.g. a tunnel or a reverse proxy, for a page served over https) and
-raw TCP on the same port. One guest leases it at a time.
+raw TCP on the same port. Several guests lease it at once, each part of its
+cores and memory (the SDK leases a core count's share of the free memory);
+a guest uses several nodes, their cores one CPU range after another.
 
 | File | What |
 | --- | --- |
@@ -41,6 +44,7 @@ raw TCP on the same port. One guest leases it at a time.
 | `src/swap.zig` | the swap store |
 | `src/wasmtime_host.zig` | `kwemu-wasmtime`: kwemu's wasm build with its JIT on Wasmtime (`-Dwasmtime=DIR`) |
 | `bench/executors.mjs` | the executors compared on the kwemu benchmark guests |
+| `bench/remote.sh` | a node's CPU (and with `--swap` its swap) against local ones in a booted guest, and a pipeline's output checked |
 
 The SDK side: `js/core/kwnode.ts` (the client), `kwnode-host.ts` (the
 lease, the GPU ports, the swap disk), `kwnode-cpu.ts` (a remote CPU,
@@ -72,7 +76,9 @@ there. Inline and worker mode (the CLI with `--cpus 2` or more) both work.
   kw_remote_log`, asm/kwcpu.h), which the host reads before each RUN: TLB
   flushes on that CPU, user pages the kernel wrote, switches of mm (by a
   generation that is never reused, unlike a page table's address), and
-  whether the mm ran on another CPU since. Pages written through ptrace or
+  whether the mm ran on another CPU since. The log is in order: what the
+  kernel logged before a switch belongs to the mm it switched from, whose
+  pages the host checks when that mm runs here again. Pages written through ptrace or
   /proc/PID/mem, on any CPU, come from a shared ring. Only on overflow, or
   when the mm ran elsewhere in between, does the host compare every page.
 - Writes are tracked on the node (the first write to a page faults there
@@ -89,7 +95,8 @@ there. Inline and worker mode (the CLI with `--cpus 2` or more) both work.
 Limits:
 
 - A process whose threads run on a remote CPU and on another CPU at once
-  (it pins them there itself) runs in a coherent mode: copies checked at
+  (it pins them there itself; a CPU that only keeps the mm loaded while
+  idle does not count, `kw_mm_shared()`) runs in a coherent mode: copies checked at
   every run, writes home at least every 2 ms. Message passing and futexes
   work; atomic operations and locks across those CPUs are not reliable
   (lost updates; two remote cores sharing memory also livelocked once in
@@ -99,15 +106,15 @@ Limits:
   process_vm_writev) are not in the log.
 - The node's executor is the native kwemu, without a JIT (Executors).
 - No snapshots with remote CPUs, no CPU hotplug (a reboot attaches and
-  detaches nodes), no grace window (a lost node gives its tasks SIGILL),
-  one node's cores per guest.
+  detaches nodes), no grace window (a lost node gives its tasks SIGILL).
 
 ## Remote memory
 
 The lease's memory beyond the cores' page caches is a swap store on the
-node: the SDK attaches it as the last disk (`NodeSwapDisk`; in worker mode
+node: the SDK attaches each node's as one of the last disks (`NodeSwapDisk`; in worker mode
 the worker joins the lease for it) and turns it on with `mkswap` and
-`swapon`. `free` shows it as swap, not RAM: memory that the kernel
+`swapon`, with `vm.page-cluster` 6 (64-page readahead: swap over a link is
+bound by round trips, not bandwidth). `free` shows it as swap, not RAM: memory that the kernel
 addresses directly has to be in the wasm memory. Its pages live in the
 node's memory only and end with the lease.
 
@@ -146,7 +153,22 @@ local CPU has V8's JIT. Over a long link compute-bound work pays the first
 faults (a few dozen round trips per program) and syscall-heavy work pays a
 round trip per syscall.
 
-On the way: a thread per RUN made a syscall 729 us (now 36), a page fault
+Over a real link (2026-12-03, a Mac M-series guest host, power-gpu's node
+5.4-6.7 ms away over Tailscale on a LAN, `bench/remote.sh`): a syscall in a
+loop costs 1.13 RUNs of 6.2 ms, about 1.15 round trips; starting a small
+program costs about 100 RUNs and 370 pages. 2000 syscalls 14.3 s (local
+13 ms), awk 1.5 s (0.17), 3 fork+exec 2.9 s (0.01), a seq|sort|md5sum
+pipeline 8.5 s (0.04). The same on one machine with KWNODE_NET at 6.6, 31
+and 81 ms scales with the round trip. Swap under memory pressure (sort in
+256 MiB): 5.9 s on a local swap file, 129 s on the node's at page-cluster 3,
+94 s at 6; streaming through swap 1.7 s, 95 s and 33 s. Those swapped pages
+compressed 30x with zstd -1 (text).
+
+On the way: a thread per RUN made a syscall 729 us (now 36), every task
+moved to a remote CPU ran in the coherent mode (the CPU it left kept its
+mm loaded, idle, and counted as running it), and log entries read as the
+last mm's lost another mm's writes (a pipeline gave wrong output 1 to 2
+runs in 10, a loader once read a stale ELF header; 50 of 50 correct since), a page fault
 per page of fresh memory made `kbench mem` 48 s (now 0.21), the host's
 check of every page before each run made `sieve` 1.39 s.
 

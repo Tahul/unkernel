@@ -258,11 +258,12 @@ export interface KernelConfig {
 	/** Start a secondary CPU's thread (Platform.spawnCpu); without it an SMP kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/**
-	 * Remote CPUs (kwnode-host.ts leaseRemoteCores): `cores` more CPUs after
-	 * the `cpus` local ones, numbered from `first`, whose user code runs on
-	 * the cores of the lease `lease` at `url` (CpuInit.remote). SMP only.
+	 * Remote CPUs (kwnode-host.ts leaseRemoteCores), one range per node: `cores`
+	 * more CPUs numbered from `first`, whose user code runs on the cores of
+	 * the lease `lease` at `url` (CpuInit.remote). The ranges follow the `cpus`
+	 * local ones and each other. SMP only.
 	 */
-	remote?: { url: string; lease: { id: number; key: bigint }; first: number; cores: number; quantumMs: number };
+	remote?: readonly { url: string; lease: { id: number; key: bigint }; first: number; cores: number; quantumMs: number }[];
 	/** Why spawnCpu cannot work on this thread (Platform.whyNoCpus), checked once; a reason gives an SMP kernel one CPU. */
 	whyNoCpus?: () => CpuBlocker | undefined;
 	/**
@@ -537,7 +538,8 @@ export class Kernel {
 			limit = "unsupported";
 			this.log("[host] this platform cannot start CPU threads: the SMP kernel runs on one CPU");
 		} else if (smp) {
-			const why = cpus > 1 || opts.remote ? opts.whyNoCpus?.() : undefined;
+			const rc = opts.remote ?? [];
+			const why = cpus > 1 || rc.length ? opts.whyNoCpus?.() : undefined;
 			if (why) {
 				limit = why.reason;
 				this.log(`[host] cannot start CPU threads here (${why.message}): the SMP kernel runs on one CPU`);
@@ -546,10 +548,11 @@ export class Kernel {
 				this.cpus = MAX_CPUS;
 				this.log(`[host] ${cpus} CPUs asked: the SMP kernel runs on at most ${MAX_CPUS}`);
 			} else this.cpus = cpus;
-			const rc = opts.remote;
-			if (rc && !why && opts.spawnCpu && rc.first === this.cpus && this.cpus + rc.cores <= MAX_CPUS) this.cpus += rc.cores;
-			else if (rc) this.log(`[host] the kwnode's ${rc.cores} cores are not used (the kernel runs on ${this.cpus} CPUs)`);
-		} else if (opts.remote) {
+			const total = rc.reduce((n, r) => n + r.cores, 0);
+			const contiguous = rc.every((r, i) => r.first === (i ? rc[i - 1]!.first + rc[i - 1]!.cores : this.cpus));
+			if (rc.length && !why && opts.spawnCpu && contiguous && this.cpus + total <= MAX_CPUS) this.cpus += total;
+			else if (rc.length) this.log(`[host] the kwnodes' ${total} cores are not used (the kernel runs on ${this.cpus} CPUs)`);
+		} else if (opts.remote?.length) {
 			this.log("[host] the kwnode's cores need the SMP kernel (cpus: 2 or more)");
 		}
 		if (limit) this.cpuLimit = { requested: cpus, reason: limit };
@@ -730,9 +733,10 @@ export class Kernel {
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
 				blocks: this.block.directDisks(), blockCounters,
-				remote: this.opts.remote && cpu >= this.opts.remote.first ? {
-					url: this.opts.remote.url, lease: this.opts.remote.lease, core: cpu - this.opts.remote.first, quantumMs: this.opts.remote.quantumMs,
-				} : undefined,
+				remote: (() => {
+					const r = this.opts.remote?.find((x) => cpu >= x.first && cpu < x.first + x.cores);
+					return r && { url: r.url, lease: r.lease, core: cpu - r.first, quantumMs: r.quantumMs };
+				})(),
 			});
 		} catch (e) {
 			if (log) this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);

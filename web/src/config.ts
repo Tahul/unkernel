@@ -223,6 +223,21 @@
 //                                      discarded at any time), off elsewhere.
 //   ?askleave=0                        no question when the page is closed or left while such a
 //                                      machine runs (beforeunload; staying suspends)
+//   node=<url>[ <cores>][ gpu]\n...     saved only (Settings, Machine; a URL parameter is ignored,
+//                                      as a link must not send the guest's memory to another
+//                                      machine): resource machines, one per line, each a kwnode
+//                                      (node/README.md: ws(s)://host:port/#token=…) that rents
+//                                      its cores, memory and GPU to the guest, and optionally how
+//                                      many of its cores (0: none; default all it has free), the
+//                                      SDK's createKernel({ nodes }). Their cores are CPUs after
+//                                      the local ones, in order (only with 2 or more CPUs: the
+//                                      SMP kernel), their memory is swap. With gpu, the first such
+//                                      machine with a GPU renders guest Vulkan (instead of this
+//                                      browser's WebGPU) and its nvidia-smi is the guest's,
+//                                      read-only; GL stays this browser's. ws:// only from an http page (mixed
+//                                      content). Each node must list the page's origin in its
+//                                      allow_origins. No auto-suspend meanwhile (no snapshots with
+//                                      remote CPUs).
 //   ?showcase[=warm,<step>,...]        URL only: a fast scripted tour of the apps with captions;
 //                                      warm pre-installs them, step ids pick a subset
 //                                      (showcase.ts); read in launcher.ts
@@ -306,7 +321,47 @@ export const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init";
 /** localStorage: the saved settings (the header above), a JSON object of strings. */
 export const SETTINGS_KEY = "kw.settings";
 /** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
-export const SETTING_NAMES: readonly string[] = ["mem", "swap", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost"];
+export const SETTING_NAMES: readonly string[] = ["mem", "swap", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost", "node"];
+/** Settings a URL parameter never sets (the header: node=). */
+const SAVED_ONLY = ["node"];
+
+/** A resource machine as the node= setting keeps it: its URL, cores ("": all it has free) and whether to use its GPU. */
+export interface NodeEntry { url: string; cores: string; gpu: boolean }
+
+/** node=: one machine per line, "URL [CORES] [gpu]". */
+export function parseNodes(v: string): NodeEntry[] {
+	return v.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+		const [url = "", ...rest] = l.split(/\s+/);
+		return { url, cores: rest.find((t) => /^\d+$/.test(t)) ?? "", gpu: rest.includes("gpu") };
+	});
+}
+
+/** The node= value of these machines (empty URLs dropped). */
+export function formatNodes(list: readonly NodeEntry[]): string {
+	return list.filter((n) => n.url.trim()).map((n) => [n.url.trim(), ...(/^\d+$/.test(n.cores.trim()) ? [n.cores.trim()] : []), ...(n.gpu ? ["gpu"] : [])].join(" ")).join("\n");
+}
+
+/** A kwnode URL as shown: its host (the token stays out of sight). */
+export function nodeHost(url: string): string {
+	try {
+		return new URL(url).host || url;
+	} catch {
+		return url.replace(/#.*$/, "");
+	}
+}
+
+/** Why the page cannot use this kwnode URL, or null. */
+export function nodeBlocker(url: string): string | null {
+	let u: URL;
+	try {
+		u = new URL(url);
+	} catch {
+		return "not a URL";
+	}
+	if (u.protocol !== "ws:" && u.protocol !== "wss:") return "not a ws:// or wss:// URL";
+	if (u.protocol === "ws:" && location.protocol === "https:") return "plain ws:// from an https page, which browsers block as mixed content (put TLS in front of the node: wss://)";
+	return null;
+}
 
 /** The saved settings ({} where there are none or localStorage refuses). */
 export function loadSettings(): Record<string, string> {
@@ -441,6 +496,14 @@ export interface Config {
 	autosuspendParam: string;
 	/** Its default on this device: "now" on phones and tablets, else "0". */
 	autosuspendDefault: string;
+	/** The Resource machines option: node= as saved ("": none). */
+	node: string;
+	/** The kwnodes this load leases (createKernel({ nodes })): node='s where nodeBlocker() allows, 0 cores each on one CPU. */
+	nodes: { url: string; cores?: number; gpu: boolean }[];
+	/** A machine's GPU renders guest Vulkan this load (one with gpu): the page starts no Vulkan renderer of its own. */
+	nodeGpu: boolean;
+	/** Why this load does not use a machine, or not its cores, or null. */
+	nodeWhy: string | null;
 	/** Guest GL this load (the GL option, on a distro of GL_DISTROS, where glBlocker() allows). */
 	gl: boolean;
 	/** The GL option: ?gl=1, or by default where the display is (?gl=0 or ?display=0: off). */
@@ -697,7 +760,7 @@ export const isMobile = (): boolean => isCoarse() || isMobileUA();
 export function readConfig(search: string = location.search, saved: Record<string, string> = loadSettings()): Config {
 	const url = new URLSearchParams(search);
 	const params = new URLSearchParams(saved);
-	for (const k of SETTING_NAMES) if (url.has(k)) params.set(k, url.get(k)!);
+	for (const k of SETTING_NAMES) if (url.has(k) && !SAVED_ONLY.includes(k)) params.set(k, url.get(k)!);
 	if (params.get("net") === "0") params.set("wisp", "0");
 	params.delete("net");
 	const coarse = isCoarse();
@@ -751,6 +814,18 @@ export function readConfig(search: string = location.search, saved: Record<strin
 	else if (distroAsked) distroWhy = `distro ${distroAsked} is not an image of this page (${[...names, "none"].join(", ")}): booting ${DEFAULT_DISTRO}`;
 	const distro = DISTROS_OFFERED.find((d) => d.name === distroParam) ?? null;
 	const autosuspend = parseAutoSuspend(params.get("autosuspend"), mobile);
+	// A kwnode: its cores only on the SMP kernel (2 or more CPUs this load).
+	const node = formatNodes(parseNodes(params.get("node") ?? ""));
+	const nodeWhys: string[] = [];
+	const nodes = parseNodes(node).flatMap((n) => {
+		const why = nodeBlocker(n.url);
+		if (why) nodeWhys.push(`${nodeHost(n.url)}: ${why}`);
+		return why ? [] : [{ url: n.url, cores: n.cores === "" ? undefined : Number(n.cores), gpu: n.gpu }];
+	});
+	if (cpus < 2 && nodes.some((n) => n.cores !== 0)) {
+		nodeWhys.push("their cores and memory need 2 or more CPUs (the SMP kernel): only their GPU this boot");
+		for (const n of nodes) n.cores = 0;
+	}
 	// Guest GL: on by default where the display is (the renderer loads on the guest's first GL use).
 	const glAsked = params.has("gl");
 	const glParam = glAsked ? params.get("gl") === "1" : glDefault(params.get("display") !== "0");
@@ -839,7 +914,11 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		shared: params.get("shared") !== "0",
 		verbose: params.get("verbose") === "1",
 		simulate: (url.get("simulate") || "").split(",").filter(Boolean),
-		autosuspend: autosuspend.delayS,
+		node,
+		nodes,
+		nodeWhy: nodeWhys.length ? nodeWhys.join("; ") : null,
+		nodeGpu: nodes.some((n) => n.gpu),
+		autosuspend: nodes.length ? null : autosuspend.delayS,
 		autosuspendParam: autosuspend.value,
 		autosuspendDefault: autoSuspendDefault(mobile),
 		askLeave: params.get("askleave") !== "0",
@@ -853,7 +932,8 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		// Not settings (SETTING_NAMES): this load's URL only.
 		glStrictWaits: url.get("glwait") === "strict",
 		gpu: glParam && !glWhy && url.get("gpu") !== "0" && params.get("display") !== "0",
-		vk: vkParam && !vkWhy,
+		// A resource machine's GPU instead (node= with gpu): the SDK serves guest Vulkan from it.
+		vk: vkParam && !vkWhy && !nodes.some((n) => n.gpu),
 		vkParam,
 		vkAsked,
 		vkBlocked,

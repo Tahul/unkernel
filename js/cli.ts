@@ -239,9 +239,10 @@ as uid and gid 1000's (the distro images' user); symlinks stay symlinks and are
 never followed on the host.
 
 --node URL uses a kwnode (node/README.md), a machine that rents its cores and
-GPU to the guest (repeatable). The first node with cores adds them as CPUs
-after the --cpus local ones (all it offers, or --node-cores N; 0: none); they
-boot isolated, so taskset -c CPU or numactl puts work there. The guest's
+GPU to the guest (repeatable). Each node with free cores adds them as CPUs
+after the --cpus local ones and the earlier nodes' (all it offers, or
+--node-cores N from each; 0: none), and its memory as swap; they boot
+isolated, so taskset -c CPU or numactl puts work there. The guest's
 Vulkan (and GL, if offered) runs on the first node with each renderer. It
 needs vsock; remote CPUs need a kernel with KW_REMOTE_CPUS.
 

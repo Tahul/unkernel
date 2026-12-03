@@ -58,7 +58,7 @@ export interface WorkerBootSpec {
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
 	/** Remote CPUs and swap the owner leased from a kwnode (kwnode-host.ts); the worker's CPU threads and swap disk join it. */
-	remoteLease?: RemoteLease;
+	remoteLeases?: RemoteLease[];
 	consoleSize?: { cols: number; rows: number };
 	/** Disk and network specs (devices.ts), built by the worker's registry. */
 	disks?: DiskSpec[];

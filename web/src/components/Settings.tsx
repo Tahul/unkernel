@@ -70,7 +70,7 @@ const SECTIONS: SectionDef[] = [
 ];
 /** Which section each saved setting's control is in (ui.nextSettings()'s names), for the changed dots. */
 const SETTING_SECTION: Record<string, Tab> = {
-	mem: "boot", cpus: "boot", worker: "boot", jit: "boot", verbose: "boot", append: "boot",
+	mem: "boot", cpus: "boot", worker: "boot", jit: "boot", verbose: "boot", append: "boot", node: "boot",
 	distro: "distro", root: "distro", data: "storage", datasize: "storage", wisp: "network",
 	tailscale: "network", tsserver: "network", tsserverkey: "network", tshost: "network",
 	display: "display", gl: "display", vk: "display", sound: "display", mic: "display", cam: "display", autosuspend: "session", askleave: "session",
