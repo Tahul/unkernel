@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 //! Native front end of the kwemu test harness (links the native libkwemu.a).
-//! usage: kwemu-harness [--stats] [--verbose] [--slice N] [--mem MiB] [--ref] [--lockstep SEED] guest.elf [args...]
+//! usage: kwemu-harness [--stats] [--verbose] [--slice N] [--mem MiB] [--ref] [--lockstep SEED]
+//!        [--remote HOST:PORT [--token T] [--prefetch N]] guest.elf [args...]
+//! --remote runs the guest's user code on a kwnode (harness_remote.zig);
+//! the token defaults to $KWNODE_TOKEN, KWNODE_NET simulates the network.
 
 const std = @import("std");
 const kw = @import("kw_h");
 const harness = @import("harness.zig");
+const harness_remote = @import("harness_remote.zig");
+const proto = @import("kwnode_proto");
 
 var io: std.Io = undefined;
 
@@ -32,6 +37,9 @@ pub fn main(init: std.process.Init) !u8 {
     var opt: harness.Options = .{};
     var mem_mib: usize = 512;
     var lock_seed: ?u64 = null;
+    var remote_addr: ?[]const u8 = null;
+    var token: []const u8 = init.environ_map.get("KWNODE_TOKEN") orelse "";
+    var prefetch: u32 = 16;
     var i: usize = 1;
     while (i < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--stats")) opt.stats = true;
@@ -49,9 +57,21 @@ pub fn main(init: std.process.Init) !u8 {
             i += 1;
             mem_mib = try std.fmt.parseInt(usize, args[i], 10);
         }
+        if (std.mem.eql(u8, args[i], "--remote") and i + 1 < args.len) {
+            i += 1;
+            remote_addr = args[i];
+        }
+        if (std.mem.eql(u8, args[i], "--token") and i + 1 < args.len) {
+            i += 1;
+            token = args[i];
+        }
+        if (std.mem.eql(u8, args[i], "--prefetch") and i + 1 < args.len) {
+            i += 1;
+            prefetch = try std.fmt.parseInt(u32, args[i], 10);
+        }
     }
     if (i >= args.len) {
-        hostWrite(2, "usage: kwemu-harness [--stats] [--verbose] [--slice N] [--mem MiB] [--ref] [--lockstep SEED] guest.elf [args...]\n");
+        hostWrite(2, "usage: kwemu-harness [--stats] [--verbose] [--slice N] [--mem MiB] [--ref] [--lockstep SEED] [--remote HOST:PORT [--token T] [--prefetch N]] guest.elf [args...]\n");
         return 2;
     }
     const image = try std.Io.Dir.cwd().readFileAlloc(io, args[i], gpa, .limited(256 << 20));
@@ -68,6 +88,26 @@ pub fn main(init: std.process.Init) !u8 {
         hostWrite(2, ": cannot load guest\n");
         return 2;
     };
+    if (remote_addr) |ra| {
+        const rbuf = try gpa.alloc(u8, proto.max_frame + 64);
+        defer gpa.free(rbuf);
+        var wbuf: [64 << 10]u8 = undefined;
+        var client: harness_remote.Client = undefined;
+        client.connect(gpa, io, ra, token, @as(u64, mem_mib) << 20, rbuf, &wbuf) catch |e| {
+            hostWrite(2, "kwemu-harness: cannot use kwnode at ");
+            hostWrite(2, ra);
+            hostWrite(2, ": ");
+            hostWrite(2, @errorName(e));
+            hostWrite(2, "\n");
+            return 2;
+        };
+        if (init.environ_map.get("KWNODE_NET")) |s| client.conn.net = proto.NetSim.parse(s);
+        client.prefetch = prefetch;
+        m.remote = client.remote();
+        const code = m.run();
+        if (opt.stats) client.printStats(&m);
+        return code;
+    }
     const seed = lock_seed orelse return m.run();
     // Lockstep: a second machine (the reference) on its own memory.
     const mem2 = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), mem_mib << 20);
