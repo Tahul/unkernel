@@ -26,6 +26,9 @@ pub const Type = enum(u8) {
     run = 0x10,
     event = 0x11,
     interrupt = 0x12,
+    dirty = 0x13,
+    sync = 0x14,
+    synced = 0x15,
     blk_read = 0x30,
     blk_data = 0x31,
     blk_write = 0x32,
@@ -60,6 +63,10 @@ pub const core_cache: u64 = 256 << 20;
 
 /// RUN flags.
 pub const run_drop_all: u32 = 1 << 0;
+/// Keep the dirty pages on the node at KW_EV_BUDGET (SYNC or the next other event brings them).
+pub const run_lazy: u32 = 1 << 1;
+/// DIRTY frames are cut at about this size.
+pub const dirty_chunk: usize = 4 << 20;
 
 /// OPEN kinds.
 pub const Kind = enum(u8) { vk = 1, gl = 2, _ };

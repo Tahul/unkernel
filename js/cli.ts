@@ -400,7 +400,8 @@ let kernelHasErofs = false;
 try {
 	let bytes: Uint8Array = readFileSync(kernelPath);
 	// --cpus N with a bundle that carries an SMP patch (kernel/tools/bundle.mjs --smp): boot the SMP kernel it makes.
-	if (smpCpus > 1) {
+	// So does --node: a kwnode's cores are CPUs of the SMP kernel.
+	if (smpCpus > 1 || (args.includes("--node") && opt("node-cores") !== "0")) {
 		const tp = performance.now();
 		const smp = await smpKernelFromBundle(bytes);
 		if (smp) {

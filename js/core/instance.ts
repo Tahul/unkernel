@@ -26,7 +26,7 @@ import { CommandTable, parseCommands, type CommandsOption, type HostCommand } fr
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
 import { prepareGl, startGl, type GlHost, type GlModuleSource, type GlOption } from "./gl.ts";
 import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from "./vk.ts";
-import { leaseRemoteCores, NodeSwapDisk, startNodes, type RemoteCores } from "./kwnode-host.ts";
+import { leaseOf, leaseRemoteCores, NodeSwapDisk, startNodes, type RemoteCores, type RemoteLease } from "./kwnode-host.ts";
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
@@ -395,6 +395,8 @@ export interface CreateKernelOptions {
 	 * Default true.
 	 */
 	nodeSwap?: boolean;
+	/** @internal Worker mode, in the worker: the owner lease of remote CPUs (and swap). */
+	remoteLease?: RemoteLease;
 	/**
 	 * Guest VA-API (va.ts, va/PROTOCOL.md): the guest's libva driver
 	 * (kw_drv_video.so, which libva loads for the virtio-gpu device as
@@ -1295,7 +1297,12 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const cameraStore = vaPrep && vaPrep.opts.camera !== false && typeof opts.camera === "object" && opts.camera.read ? new CameraFrameStore() : undefined;
 	if (opts.worker) {
 		checkWorkerOptions(platform, opts);
-		const vm = await createKernelInWorker(platform, opts, progress, glPrep?.gpu, mounts, cameraStore);
+		// Remote CPUs: leased here, before the worker boots; its CPU threads and swap disk join the lease.
+		const wlog = opts.log ?? ((m: string) => console.error(m));
+		const wremote = opts.nodes?.length && opts.nodeCores !== 0 && !opts.restore
+			? await leaseRemoteCores(opts.nodes, Math.max(1, Math.floor(opts.cpus ?? 1)), opts.nodeCores, wlog) : undefined;
+		const wlease = wremote ? leaseOf(wremote) : undefined;
+		const vm = await createKernelInWorker(platform, wlease ? { ...opts, remoteLease: wlease } : opts, progress, glPrep?.gpu, mounts, cameraStore);
 		if (opts.distro !== undefined && vm.vsock) watchDefaultUser(vm.vsock, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.serial) attachSerialBackends(vm.serial, typeof opts.serial === "object" ? opts.serial.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.bluetooth && typeof opts.bluetooth === "object" && opts.bluetooth.attach) attachBluetoothController(vm.bluetooth, opts.bluetooth.attach, opts.log ?? ((m: string) => console.error(m)));
@@ -1305,10 +1312,15 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		vm.attachGl(startGl(glPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVk(startVk(vkPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		if (opts.nodes?.length) {
-			if (opts.nodeCores !== 0) (opts.log ?? ((m: string) => console.error(m)))("[host] kwnode: remote CPUs are not available in worker mode yet; its nodes serve the GPU only");
-			const nodes = startNodes(opts.nodes, vm.vsock, { vk: !!vkPrep, gl: !!glPrep }, opts.log ?? ((m: string) => console.error(m)));
-			void vm.exited.then(() => nodes.close());
+			const nodes = startNodes(opts.nodes, vm.vsock, { vk: !!vkPrep, gl: !!glPrep }, wlog, wremote);
+			void vm.exited.then(() => {
+				nodes.close();
+				wremote?.node.close();
+			});
 		}
+		// The worker attached the swap disk last (after the distro image and the disks).
+		if (wlease?.swapBytes && opts.nodeSwap !== false && vm.vsock)
+			swapOn(vm, (opts.distro !== undefined ? 1 : 0) + (opts.disks?.length ?? 0), wlease.swapBytes, wlog);
 		vm.attachVa(startVa(vaPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu, cameraStore));
 		opts = { ...opts, restore: undefined }; // see the end
 		return vm;
@@ -1321,7 +1333,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const kernelSource = opts.kernel ?? platform.defaultKernel();
 	if (!(kernelSource instanceof WebAssembly.Module)) progress({ stage: "compile" });
 	const [module, initrdBytes] = await Promise.all([
-		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1 || wantRemote, fetch: kernelFetchOf(opts) }),
+		loadKernelModule(kernelSource, { ...loadOpts, what: "kernel", smp: (opts.cpus ?? 1) > 1 || wantRemote || !!opts.remoteLease, fetch: kernelFetchOf(opts) }),
 		opts.initrd == null ? opts.initrd : loadBytes(opts.initrd, { ...loadOpts, what: "initrd" }),
 	]);
 	const compileMs = kernelSource instanceof WebAssembly.Module ? 0 : performance.now() - t0;
@@ -1345,18 +1357,25 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		throw new BootError("boot", `disks: ${disks.length} disks${distro ? " (the distro image included)" : ""}, and the kernel takes at most ${MAX_DEVS}`);
 	}
 	const localCpus = Math.max(1, Math.floor(opts.cpus ?? 1));
+	// The node's connection when this thread leased (inline); the lease, from it or from the worker's owner.
 	let remote: RemoteCores | undefined;
 	if (wantRemote && WebAssembly.Module.imports(module).some((i) => i.name === "wasm_remote_run"))
 		remote = await leaseRemoteCores(opts.nodes!, localCpus, opts.nodeCores, log);
 	else if (wantRemote) log("[host] kwnode: this kernel has no remote CPUs (KW_REMOTE_CPUS); its nodes serve the GPU only");
+	const lease = remote ? leaseOf(remote) : opts.remoteLease;
 	const baseCmdline = (opts.cmdline ?? (initrdBytes === undefined && bundled.initrd && bundled.cmdline ? bundled.cmdline
 		: disks.length && !initrd ? "console=hvc0 root=/dev/wda rw" : "console=hvc0 rdinit=/init")) + swapArgs(opts)
 		+ (opts.aslr ? " kw.aslr=1" : "");
 	// The remote CPUs are isolated: only what is pinned there runs there (node/README.md, Remote cores).
-	const cmdline = remote ? `${baseCmdline} isolcpus=domain,${remote.first}-${remote.first + remote.cores - 1}` : baseCmdline;
-	// The node's memory as swap: the last disk, where the kernel takes one more.
-	const swapBytes = remote && opts.nodeSwap !== false && vopt && !raw && disks.length < MAX_DEVS ? remote.node.lease_!.swapBytes : 0;
-	const swapDisk = swapBytes ? new NodeSwapDisk(remote!.node, swapBytes) : undefined;
+	const cmdline = lease ? `${baseCmdline} isolcpus=domain,${lease.first}-${lease.first + lease.cores - 1}` : baseCmdline;
+	// The node's memory as swap: the last disk, where the kernel takes one more (the owner turns it on in worker mode).
+	const swapBytes = lease && opts.nodeSwap !== false && disks.length < MAX_DEVS ? lease.swapBytes : 0;
+	let swapDisk: NodeSwapDisk | undefined;
+	try {
+		if (swapBytes) swapDisk = remote ? new NodeSwapDisk(remote.node, swapBytes) : await NodeSwapDisk.join(lease!);
+	} catch (e) {
+		log(`[host] kwnode: no swap disk: ${(e as Error).message}`);
+	}
 	const kdisks = swapDisk ? [...disks, swapDisk] : disks;
 
 	let tailscale: TailscaleClient | undefined;
@@ -1410,7 +1429,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			cpus: opts.cpus,
 			spawnCpu: platform.spawnCpu,
 			whyNoCpus: platform.whyNoCpus,
-			remote: remote && { url: remote.url, lease: { id: remote.node.lease_!.id, key: remote.node.lease_!.key }, first: remote.first, cores: remote.cores, quantumMs: remote.quantumMs },
+			remote: lease && { url: lease.url, lease: { id: lease.id, key: lease.key }, first: lease.first, cores: lease.cores, quantumMs: lease.quantumMs },
 			consoleRing: opts.consoleRing,
 			flushOutput: opts.flushOutput,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
@@ -1514,12 +1533,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		tailscale.attachGuest((script, sig) => instance.exec("sh", ["-c", script], { signal: sig, user: "root" }) as Promise<{ exitCode: number | null; stdout: string; stderr: string }>);
 	instance.attachGl(startGl(glPrep, vsock, log));
 	instance.attachVk(startVk(vkPrep, vsock, log));
-	if (swapDisk) {
-		const dev = `/dev/wd${String.fromCharCode(97 + kdisks.length - 1)}`;
-		void instance.exec("sh", ["-c", `[ -e /proc/swaps ] || { echo "no CONFIG_SWAP"; exit 3; }; mkswap ${dev} >/dev/null && swapon ${dev}`], { user: "root" })
-			.then((r) => log(r.exitCode === 0 ? `[host] kwnode: ${Math.round(swapBytes / 2 ** 20)} MiB of swap on ${dev}` : `[host] kwnode: no swap on ${dev}: ${(r.stdout as string).trim() || (r.stderr as string).trim() || `exit ${r.exitCode}`}`))
-			.catch((e) => log(`[host] kwnode: no swap on ${dev}: ${(e as Error).message}`));
-	}
+	if (swapDisk && vsock) swapOn(instance, kdisks.length - 1, swapBytes, log);
 	if (opts.nodes?.length) {
 		const nodes = startNodes(opts.nodes, vsock, { vk: !!vkPrep, gl: !!glPrep }, log, remote);
 		void instance.exited.then(() => {
@@ -1532,4 +1546,12 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	// with it: the snapshot goes, so that a caller who drops it once this resolved does not hold it here.
 	opts = { ...opts, restore: undefined };
 	return instance;
+}
+
+/** A kwnode's swap disk (the guest's disk number `index`): mkswap and swapon through kwtty once the guest answers. */
+function swapOn(vm: { exec: KernelInstance["exec"] }, index: number, bytes: number, log: (msg: string) => void): void {
+	const dev = `/dev/wd${String.fromCharCode(97 + index)}`;
+	void vm.exec("sh", ["-c", `[ -e /proc/swaps ] || { echo "the kernel has no CONFIG_SWAP"; exit 3; }; mkswap ${dev} >/dev/null && swapon ${dev}`], { user: "root" })
+		.then((r) => log(r.exitCode === 0 ? `[host] kwnode: ${Math.round(bytes / 2 ** 20)} MiB of swap on ${dev}` : `[host] kwnode: no swap on ${dev}: ${String(r.stdout).trim() || String(r.stderr).trim() || `exit ${r.exitCode}`}`))
+		.catch((e) => log(`[host] kwnode: no swap on ${dev}: ${(e as Error).message}`));
 }

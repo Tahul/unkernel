@@ -87,11 +87,11 @@ test "sparse reads, writes, zero pages and discard" {
     var buf: [10000]u8 = undefined;
     try s.read(100, &buf);
     try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
-    try s.write(4000, "hello across a page");
+    try s.write(4090, "hello across a page");
     try std.testing.expectEqual(2 * page, s.used());
-    try s.read(4000, buf[0..19]);
+    try s.read(4090, buf[0..19]);
     try std.testing.expectEqualStrings("hello across a page", buf[0..19]);
-    try s.write(4000, &([_]u8{0} ** 19));
+    try s.write(4090, &([_]u8{0} ** 19));
     try std.testing.expectEqual(0, s.used());
     try s.write(8192, "x");
     s.discard(8192, page);

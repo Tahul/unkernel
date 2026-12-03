@@ -170,7 +170,7 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/Kbuild                         |    1 +
- arch/wasm/Kconfig                        |  119 ++
+ arch/wasm/Kconfig                        |  133 +++
  arch/wasm/Kconfig.debug                  |    1 +
  arch/wasm/Makefile                       |   64 ++
  arch/wasm/include/asm/Kbuild             |   11 +
@@ -192,11 +192,11 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
  arch/wasm/include/asm/kw_emu.h           |  249 +++++
- arch/wasm/include/asm/kwcpu.h            |   23 +
+ arch/wasm/include/asm/kwcpu.h            |   80 ++
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
- arch/wasm/include/asm/mmu.h              |   10 +
- arch/wasm/include/asm/mmu_context.h      |   33 +
+ arch/wasm/include/asm/mmu.h              |   21 +
+ arch/wasm/include/asm/mmu_context.h      |   43 +
  arch/wasm/include/asm/page.h             |   78 ++
  arch/wasm/include/asm/panic.h            |   15 +
  arch/wasm/include/asm/park.h             |   74 ++
@@ -219,7 +219,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/unistd.h           |   13 +
  arch/wasm/include/asm/vmalloc.h          |    6 +
  arch/wasm/include/asm/wasi.h             |  143 +++
- arch/wasm/include/asm/wasm.h             |  134 +++
+ arch/wasm/include/asm/wasm.h             |  162 +++
  arch/wasm/include/uapi/asm/Kbuild        |    2 +
  arch/wasm/include/uapi/asm/auxvec.h      |   26 +
  arch/wasm/include/uapi/asm/bitsperlong.h |   14 +
@@ -254,12 +254,12 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/reboot.c                |   46 +
  arch/wasm/kernel/setup.c                 |   70 ++
  arch/wasm/kernel/signal.c                |  324 ++++++
- arch/wasm/kernel/smp.c                   |  314 ++++++
+ arch/wasm/kernel/smp.c                   |  381 +++++++
  arch/wasm/kernel/sync.c                  |   35 +
  arch/wasm/kernel/sys.c                   |   27 +
  arch/wasm/kernel/syscall_table.c         |   24 +
  arch/wasm/kernel/time.c                  |  126 +++
- arch/wasm/kernel/traps.c                 |  246 +++++
+ arch/wasm/kernel/traps.c                 |  259 +++++
  arch/wasm/kernel/vmlinux.lds.S           |  110 ++
  arch/wasm/kernel/wait.c                  |  268 +++++
  arch/wasm/kernel/wasi.c                  |  382 +++++++
@@ -267,15 +267,15 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/lib/delay.c                    |   20 +
  arch/wasm/lib/multi3.c                   |   25 +
  arch/wasm/mm/Makefile                    |    6 +
- arch/wasm/mm/fault.c                     |  367 +++++++
+ arch/wasm/mm/fault.c                     |  427 ++++++++
  arch/wasm/mm/init.c                      |   47 +
  arch/wasm/mm/sigpage.c                   |   63 ++
- arch/wasm/mm/tlb.c                       |  397 +++++++
+ arch/wasm/mm/tlb.c                       |  432 ++++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 +++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10824 insertions(+)
+ 106 files changed, 11119 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -390,7 +390,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/Kconfig
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,133 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +menu "Wasm-specific options"
@@ -463,6 +463,20 @@ new file mode 100644
 +	  (zig build -Dkwemu-atomics=true). Parking and snapshots
 +	  (KW_PARK) work on SMP too; a snapshot restores only with the
 +	  CPU count it was saved with.
++
++# Remote CPUs (unkernel node/README.md): CPUs whose user code runs on a
++# kwnode, another machine's core. The kernel runs on them here as on any
++# CPU; user_mode_loop() asks the host (wasm_remote_run()) instead of
++# kwemu, and the host carries the pages the node needs. The host says
++# which CPUs are remote (wasm_remote_cpu()).
++config KW_REMOTE_CPUS
++	bool "Remote CPUs (kwnode)"
++	depends on SMP
++	default y
++	help
++	  Let the host make some CPUs remote: their user code runs on a
++	  kwnode core over the network (one round trip per kernel entry).
++	  Costs nothing on a host that makes none.
 +
 +# Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
 +# and the snapshots built on it (kernel.md, Parking).
@@ -1736,7 +1750,7 @@ diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kwcpu.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,80 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU of the running CPU (arch/wasm/mm/tlb.c), and the
@@ -1758,6 +1772,63 @@ new file mode 100644
 +#else
 +extern struct kw_cpu *const wasm_kw_cpu;
 +#endif
++
++struct mm_struct;
++#ifdef CONFIG_KW_REMOTE_CPUS
++#include <linux/cpumask.h>
++/* The CPUs whose user code runs on a kwnode core (smp.c, traps.c). */
++extern struct cpumask kw_remote_cpus;
++#define kw_cpu_remote() cpumask_test_cpu(raw_smp_processor_id(), &kw_remote_cpus)
++
++/*
++ * What a remote CPU's kernel did that the node's copies must see: TLB
++ * flushes on this CPU ([start, end); end 0: everything), user pages the
++ * kernel wrote (start | 1, one page), switches of mm (start 2, end the
++ * mm's mm_context_t.gen + 1) and its migrations (start 4, end its
++ * mm_context_t.moved + 1). The host reads and empties it before
++ * each run (it gets its address from wasm_remote_cpu()); written only by
++ * this CPU while it is not in wasm_remote_run(), read only by its host
++ * while it is, so it needs no lock. On overflow the host checks every page.
++ */
++#define KW_REMOTE_LOG	256
++struct kw_remote_log {
++	u32 n;
++	u32 overflow;
++	/* the address of kw_remote_wlog, for the host */
++	u64 wlog;
++	/* the running mm is loaded on another CPU too (traps.c, before each run) */
++	u32 shared;
++	u32 _pad;
++	u64 e[KW_REMOTE_LOG][2];
++};
++void kw_remote_note(u64 start, u64 end);
++void kw_remote_set_shared(bool shared);
++
++/*
++ * User pages the kernel wrote through copy_to_user_page() (ptrace's
++ * POKETEXT and POKEDATA, /proc/PID/mem), on any CPU into any mm: { the
++ * mm's gen + 1, the page }, a ring every remote CPU's host reads from its
++ * last seq. Written only while a CPU is remote.
++ */
++#define KW_REMOTE_WLOG	256
++struct kw_remote_wlog {
++	u64 seq;
++	u64 e[KW_REMOTE_WLOG][2];
++};
++void kw_remote_written(struct mm_struct *mm, unsigned long addr);
++void kw_remote_sync(void);
++#else
++#define kw_cpu_remote() false
++static inline void kw_remote_note(u64 start, u64 end) { }
++static inline void kw_remote_written(struct mm_struct *mm, unsigned long addr) { }
++static inline void kw_remote_sync(void) { }
++#endif
++
++/* This CPU's kwemu flushes, as the node's copies must see them too. */
++#define kw_tlb_range(s, e) do { u64 __s = (s), __e = (e); \
++	kw_flush_tlb_range(wasm_kw_cpu, __s, __e); kw_remote_note(__s, __e); } while (0)
++#define kw_tlb_all() do { kw_flush_tlb_all(wasm_kw_cpu); kw_remote_note(0, 0); } while (0)
++#define kw_tlb_pgd(pgd) do { kw_set_pgd(wasm_kw_cpu, (pgd)); kw_remote_note(0, 0); } while (0)
 +
 +#endif /* _ASM_WASM_KWCPU_H */
 diff --git a/arch/wasm/include/asm/kwprof.h b/arch/wasm/include/asm/kwprof.h
@@ -1895,7 +1966,7 @@ diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/mmu.h
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,21 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_MMU_H
@@ -1903,6 +1974,17 @@ new file mode 100644
 +
 +typedef struct {
 +	unsigned long sigpage;	/* user address of the rt_sigreturn trampoline */
++	/*
++	 * Which mm this is, never reused (a page table's address is): what a
++	 * remote CPU's host keeps the node's pages under (asm/kwcpu.h).
++	 */
++	u64 gen;
++	/*
++	 * Switches to this mm on another CPU than the last one: a remote CPU's
++	 * host checks its copies when it changed since that CPU last ran it.
++	 */
++	u64 moved;
++	int last_cpu;
 +} mm_context_t;
 +
 +#endif /* _ASM_WASM_MMU_H */
@@ -1910,7 +1992,7 @@ diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_con
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/mmu_context.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,43 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_MMU_CONTEXT_H
@@ -1934,6 +2016,16 @@ new file mode 100644
 +#endif
 +
 +void kw_mm_release(struct mm_struct *mm);
++
++extern atomic64_t kw_mm_gen;
++#define init_new_context init_new_context
++static inline int init_new_context(struct task_struct *tsk, struct mm_struct *mm)
++{
++	mm->context.gen = atomic64_inc_return(&kw_mm_gen);
++	mm->context.moved = 0;
++	mm->context.last_cpu = -1;
++	return 0;
++}
 +
 +#define destroy_context destroy_context
 +static inline void destroy_context(struct mm_struct *mm)
@@ -3731,7 +3823,7 @@ diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/wasm.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,162 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_WASM_H
@@ -3841,6 +3933,34 @@ new file mode 100644
 + */
 +int wasm_cpu_start(int cpu, struct task_struct *idle)
 +	__unkernel_import(wasm_cpu_start);
++
++#ifdef CONFIG_KW_REMOTE_CPUS
++struct kw_cpu;
++struct kw_regs;
++struct kw_remote_log;
++/*
++ * Whether this CPU is remote (its user code runs on a kwnode core). Asked
++ * once, by the CPU, which gives the host its log (asm/kwcpu.h).
++ */
++int wasm_remote_cpu(struct kw_remote_log *log)
++	__unkernel_import(wasm_remote_cpu);
++/*
++ * kw_run() on a remote CPU: the host runs @regs on the node until an event
++ * and fills @regs, @cpu->ev and @cpu->icount as kw_run() would. A pending
++ * interrupt (the CPU's word) ends it with KW_EV_INTERRUPT. JSPI: the host
++ * suspends this CPU's thread meanwhile.
++ */
++u32 wasm_remote_run(struct kw_cpu *cpu, struct kw_regs *regs)
++	__unkernel_import(wasm_remote_run);
++/*
++ * A remote CPU leaves its user mm (switch_mm(), lazy TLB): the pages the
++ * node wrote and kept (lazy write-back at ticks) come home first, since
++ * flushes of that mm stop waiting for this CPU. JSPI; nothing to do (no
++ * round trip) when the node keeps none.
++ */
++void wasm_remote_sync(void)
++	__unkernel_import(wasm_remote_sync);
++#endif
 +
 +/*
 + * @task's suspended stack in this CPU's thread will never run: the task
@@ -8978,7 +9098,7 @@ diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/smp.c
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,381 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SMP: one instance of the kernel module per CPU, each in its own host
@@ -9173,6 +9293,66 @@ new file mode 100644
 +			 "global.set kw_irq_word" : : "r"(word) : "memory");
 +}
 +
++#ifdef CONFIG_KW_REMOTE_CPUS
++/* The CPUs whose user code runs on a kwnode core (traps.c). */
++struct cpumask kw_remote_cpus;
++static DEFINE_PER_CPU(struct kw_remote_log, kw_remote_logs);
++
++/*
++ * asm/kwcpu.h: before a remote CPU's kernel flushes, reads or writes user
++ * memory, or leaves the mm, the pages its node wrote and kept come home.
++ */
++void kw_remote_sync(void)
++{
++	if (kw_cpu_remote())
++		wasm_remote_sync();
++}
++
++static struct kw_remote_wlog kw_remote_wlog;
++static DEFINE_SPINLOCK(kw_remote_wlog_lock);
++
++/* asm/kwcpu.h: a user page the kernel wrote into mm through copy_to_user_page(). */
++void kw_remote_written(struct mm_struct *mm, unsigned long addr)
++{
++	unsigned long flags;
++	u64 i;
++
++	if (cpumask_empty(&kw_remote_cpus))
++		return;
++	spin_lock_irqsave(&kw_remote_wlog_lock, flags);
++	i = kw_remote_wlog.seq % KW_REMOTE_WLOG;
++	kw_remote_wlog.e[i][0] = mm->context.gen + 1;
++	kw_remote_wlog.e[i][1] = addr & PAGE_MASK;
++	smp_wmb();
++	WRITE_ONCE(kw_remote_wlog.seq, kw_remote_wlog.seq + 1);
++	spin_unlock_irqrestore(&kw_remote_wlog_lock, flags);
++}
++
++/* asm/kwcpu.h: before each run of a remote CPU, whether another CPU has the mm too. */
++void kw_remote_set_shared(bool shared)
++{
++	this_cpu_ptr(&kw_remote_logs)->shared = shared;
++}
++
++/* asm/kwcpu.h: a flush or a written user page, for the host of a remote CPU. */
++void kw_remote_note(u64 start, u64 end)
++{
++	struct kw_remote_log *log;
++
++	if (!kw_cpu_remote())
++		return;
++	wasm_remote_sync();
++	log = this_cpu_ptr(&kw_remote_logs);
++	if (log->n == KW_REMOTE_LOG) {
++		log->overflow = 1;
++		return;
++	}
++	log->e[log->n][0] = start;
++	log->e[log->n][1] = end;
++	log->n++;
++}
++#endif
++
 +asmlinkage void __noreturn kw_secondary_start(void)
 +{
 +	unsigned int cpu = smp_processor_id();
@@ -9183,6 +9363,13 @@ new file mode 100644
 +	current_thread_info()->flags &= ~_TIF_NEVER_RUN;
 +	current->thread.stack_cpu = cpu;
 +	kw_cpu_start();
++#ifdef CONFIG_KW_REMOTE_CPUS
++	this_cpu_ptr(&kw_remote_logs)->wlog = (u64)(unsigned long)&kw_remote_wlog;
++	if (wasm_remote_cpu(this_cpu_ptr(&kw_remote_logs))) {
++		cpumask_set_cpu(cpu, &kw_remote_cpus);
++		pr_info("CPU%u: remote (its user code runs on a kwnode core)\n", cpu);
++	}
++#endif
 +
 +	mmgrab(mm);
 +	current->active_mm = mm;
@@ -9529,7 +9716,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,259 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -9717,7 +9904,20 @@ new file mode 100644
 +#else
 +		local_irq_enable();
 +#endif
-+		ev = kw_run(cpu, &regs->user);
++		/*
++		 * A remote CPU's user code runs on its kwnode core, except a
++		 * ptrace step or a profiling period, which need kwemu's exact
++		 * budget: those run here (the host sees the change at its next
++		 * run and tells the node).
++		 */
++#ifdef CONFIG_KW_REMOTE_CPUS
++		if (kw_cpu_remote() && !step && !prof) {
++			/* Threads of the mm on other CPUs too: the host's coherent mode. */
++			kw_remote_set_shared(cpumask_weight(mm_cpumask(current->mm)) > 1);
++			ev = wasm_remote_run(cpu, &regs->user);
++		} else
++#endif
++			ev = kw_run(cpu, &regs->user);
 +		local_irq_disable();
 +
 +		/*
@@ -10630,7 +10830,7 @@ diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/fault.c
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,427 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Page faults and user memory access.
@@ -10731,7 +10931,7 @@ new file mode 100644
 +	need = _PAGE_ACCESSED | (access == KW_ACCESS_WRITE ? _PAGE_DIRTY : 0);
 +	if ((v & need) != need && !kw_set_ad(ptep, v, need))
 +		return false;	/* changed under us: the full fault path decides */
-+	kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++	kw_tlb_range(addr & PAGE_MASK,
 +			   (addr & PAGE_MASK) + PAGE_SIZE);
 +	return true;
 +}
@@ -10827,6 +11027,56 @@ new file mode 100644
 +		access == KW_ACCESS_EXEC ? "exec" : "read");
 +}
 +
++#ifdef CONFIG_KW_REMOTE_CPUS
++/*
++ * A remote CPU pays a round trip per fault, and fresh anonymous memory is
++ * faulted in a page at a time: after a write fault in a writable private
++ * anonymous mapping, fault in the pages after it too (16, doubling on
++ * sequential faults up to 256, as readahead does), so that the host sends
++ * them with the faulting page. Memory the task may never touch, as
++ * readahead reads data it may never use; bounded by the window.
++ */
++static DEFINE_PER_CPU(unsigned long, kw_fa_next);
++static DEFINE_PER_CPU(unsigned int, kw_fa_win);
++
++static void kw_remote_fault_around(struct mm_struct *mm, unsigned long addr)
++{
++	struct vm_area_struct *vma;
++	unsigned long a, end;
++	unsigned int win;
++
++	addr &= PAGE_MASK;
++	/*
++	 * Not under memory pressure: a window allocated ahead of a reclaim
++	 * that swaps out over the network got tasks OOM-killed that ran
++	 * fine page by page.
++	 */
++	if (global_zone_page_state(NR_FREE_PAGES) < (totalram_pages() >> 4)) {
++		this_cpu_write(kw_fa_next, 0);
++		return;
++	}
++	win = addr == this_cpu_read(kw_fa_next) ? min(this_cpu_read(kw_fa_win) * 2, 256U) : 16;
++	mmap_read_lock(mm);
++	vma = find_vma(mm, addr);
++	if (vma && vma->vm_start <= addr && vma_is_anonymous(vma) &&
++	    (vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE) {
++		end = min(vma->vm_end, addr + (unsigned long)win * PAGE_SIZE);
++		for (a = addr + PAGE_SIZE; a < end; a += PAGE_SIZE) {
++			pte_t *p = kw_walk(mm, a);
++
++			if (p && pte_present(READ_ONCE(*p)))
++				continue;
++			if (fatal_signal_pending(current) ||
++			    handle_mm_fault(vma, a, FAULT_FLAG_WRITE | FAULT_FLAG_USER, NULL) & VM_FAULT_ERROR)
++				break;
++		}
++		this_cpu_write(kw_fa_next, end);
++		this_cpu_write(kw_fa_win, win);
++	}
++	mmap_read_unlock(mm);
++}
++#endif
++
 +void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
 +			unsigned int access)
 +{
@@ -10844,8 +11094,13 @@ new file mode 100644
 +	}
 +
 +	fault = kw_handle_fault(regs, addr, access, true, &code);
-+	if (likely(!fault))
++	if (likely(!fault)) {
++#ifdef CONFIG_KW_REMOTE_CPUS
++		if (kw_cpu_remote() && access == KW_ACCESS_WRITE)
++			kw_remote_fault_around(mm, addr);
++#endif
 +		return;
++	}
 +
 +	if (fault & VM_FAULT_OOM)
 +		pagefault_out_of_memory();
@@ -10891,6 +11146,8 @@ new file mode 100644
 +	 */
 +	if (!mm || addr >= TASK_SIZE || TASK_SIZE - addr < len)
 +		return NULL;
++	/* A remote CPU: the pages its node wrote and kept come home first. */
++	kw_remote_sync();
 +
 +	for (;;) {
 +		pte_t *ptep = kw_walk(mm, addr);
@@ -10905,9 +11162,12 @@ new file mode 100644
 +			if ((v & ad) != ad) {
 +				if (!kw_set_ad(ptep, v, ad))
 +					continue;	/* changed under us: walk again */
-+				kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++				kw_tlb_range(addr & PAGE_MASK,
 +						   (addr & PAGE_MASK) + PAGE_SIZE);
 +			}
++			/* A remote CPU's node has a copy of the page to replace. */
++			if (write)
++				kw_remote_note((addr & PAGE_MASK) | 1, (addr & PAGE_MASK) + PAGE_SIZE);
 +			return (void *)((__page_val_to_pfn(v) << PAGE_SHIFT) |
 +					(addr & ~PAGE_MASK));
 +		}
@@ -11122,7 +11382,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/tlb.c
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,432 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU: one per kernel CPU. Its translation cache plays
@@ -11222,8 +11482,11 @@ new file mode 100644
 +
 +void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
 +{
-+	if (mm != &init_mm)
++	if (mm != &init_mm) {
++		/* Flushes of mm stop waiting for this CPU: its node's pages first. */
++		kw_remote_sync();
 +		this_cpu_write(kw_tlb_lazy, 1);
++	}
 +}
 +
 +/*
@@ -11238,7 +11501,16 @@ new file mode 100644
 + */
 +void kw_yield_to_host(void)
 +{
-+	bool was_lazy = this_cpu_read(kw_tlb_lazy);
++	bool was_lazy;
++
++	/*
++	 * A remote CPU's host runs its event loop during every remote run,
++	 * and its node may keep written pages, which a flush that does not
++	 * wait for this CPU would miss: no yield there.
++	 */
++	if (kw_cpu_remote())
++		return;
++	was_lazy = this_cpu_read(kw_tlb_lazy);
 +
 +	if (!was_lazy)
 +		smp_store_release(this_cpu_ptr(&kw_tlb_lazy), 1);
@@ -11248,15 +11520,34 @@ new file mode 100644
 +		smp_mb();
 +		if (this_cpu_read(kw_tlb_stale)) {
 +			this_cpu_write(kw_tlb_stale, 0);
-+			kw_flush_tlb_all(wasm_kw_cpu);
++			kw_tlb_all();
 +		}
 +	}
 +}
 +#endif
 +
++/* mm_context_t.gen: init_mm is 0, every other mm a new number. */
++atomic64_t kw_mm_gen = ATOMIC64_INIT(0);
++
 +void switch_mm(struct mm_struct *prev, struct mm_struct *next,
 +	       struct task_struct *task)
 +{
++#ifdef CONFIG_KW_REMOTE_CPUS
++	/*
++	 * Whether next ran on another CPU since it last ran here (start 4: not
++	 * a range): a remote CPU's node then checks its copies, which writes
++	 * made elsewhere do not reach through this CPU's log.
++	 */
++	if (next != &init_mm) {
++		int self = smp_processor_id();
++
++		if (READ_ONCE(next->context.last_cpu) != self) {
++			WRITE_ONCE(next->context.last_cpu, self);
++			WRITE_ONCE(next->context.moved, next->context.moved + 1);
++		}
++		kw_remote_note(4, READ_ONCE(next->context.moved) + 1);
++	}
++#endif
 +#ifdef CONFIG_SMP
 +	if (next == kw_loaded_mm) {
 +		if (this_cpu_read(kw_tlb_lazy)) {
@@ -11264,7 +11555,7 @@ new file mode 100644
 +			smp_mb();
 +			if (this_cpu_read(kw_tlb_stale)) {
 +				this_cpu_write(kw_tlb_stale, 0);
-+				kw_flush_tlb_all(wasm_kw_cpu);
++				kw_tlb_all();
 +			}
 +		}
 +		return;
@@ -11285,10 +11576,12 @@ new file mode 100644
 +	 * it stays cached here.
 +	 */
 +	cpumask_set_cpu(smp_processor_id(), mm_cpumask(next));
-+	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	/* Which mm the page table is from now on (start 2: not a range). */
++	kw_remote_note(2, next->context.gen + 1);
++	kw_tlb_pgd(__pa(next->pgd));
 +	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
 +#else
-+	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	kw_tlb_pgd(__pa(next->pgd));
 +#endif
 +	kw_loaded_mm = next;
 +}
@@ -11306,9 +11599,9 @@ new file mode 100644
 +	if (f->mm && f->mm != kw_loaded_mm)
 +		return;
 +	if (f->end)
-+		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
++		kw_tlb_range(f->start, f->end);
 +	else
-+		kw_flush_tlb_all(wasm_kw_cpu);
++		kw_tlb_all();
 +}
 +
 +/*
@@ -11415,7 +11708,7 @@ new file mode 100644
 +			    unsigned long addr, pte_t *ptep, unsigned int nr)
 +{
 +	if (vma->vm_mm == kw_loaded_mm)
-+		kw_flush_tlb_range(wasm_kw_cpu, addr,
++		kw_tlb_range(addr,
 +				   addr + (unsigned long)nr * PAGE_SIZE);
 +}
 +
@@ -11423,7 +11716,7 @@ new file mode 100644
 +				     unsigned long addr)
 +{
 +	if (vma->vm_mm == kw_loaded_mm)
-+		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++		kw_tlb_range(addr & PAGE_MASK,
 +				   (addr & PAGE_MASK) + PAGE_SIZE);
 +}
 +
@@ -11447,19 +11740,19 @@ new file mode 100644
 +#else
 +void flush_tlb_all(void)
 +{
-+	kw_flush_tlb_all(wasm_kw_cpu);
++	kw_tlb_all();
 +}
 +
 +void flush_tlb_mm(struct mm_struct *mm)
 +{
 +	if (mm == kw_loaded_mm)
-+		kw_flush_tlb_all(wasm_kw_cpu);
++		kw_tlb_all();
 +}
 +
 +void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
 +{
 +	if (vma->vm_mm == kw_loaded_mm)
-+		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++		kw_tlb_range(addr & PAGE_MASK,
 +				   (addr & PAGE_MASK) + PAGE_SIZE);
 +}
 +
@@ -11467,14 +11760,14 @@ new file mode 100644
 +		     unsigned long end)
 +{
 +	if (vma->vm_mm == kw_loaded_mm)
-+		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++		kw_tlb_range(start, end);
 +}
 +
 +void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
 +			    unsigned long addr, pte_t *ptep, unsigned int nr)
 +{
 +	if (vma->vm_mm == kw_loaded_mm)
-+		kw_flush_tlb_range(wasm_kw_cpu, addr,
++		kw_tlb_range(addr,
 +				   addr + (unsigned long)nr * PAGE_SIZE);
 +}
 +#endif
@@ -11493,6 +11786,8 @@ new file mode 100644
 +void flush_icache_user_page(struct vm_area_struct *vma, struct page *page,
 +			    unsigned long addr, int len)
 +{
++	/* A remote CPU's node may hold a copy of the page (asm/kwcpu.h). */
++	kw_remote_written(vma->vm_mm, addr);
 +	if (vma->vm_flags & VM_SHARED)
 +		flush_tlb_all();
 +	else if (vma->vm_flags & VM_EXEC)
@@ -11506,7 +11801,7 @@ new file mode 100644
 +	int self = get_cpu();
 +
 +	if (mm == kw_loaded_mm) {
-+		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		kw_tlb_pgd(__pa(swapper_pg_dir));
 +		cpumask_clear_cpu(self, mm_cpumask(mm));
 +		kw_loaded_mm = &init_mm;
 +	}
@@ -11515,7 +11810,7 @@ new file mode 100644
 +	put_cpu();
 +#else
 +	if (mm == kw_loaded_mm) {
-+		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		kw_tlb_pgd(__pa(swapper_pg_dir));
 +		kw_loaded_mm = &init_mm;
 +	}
 +#endif

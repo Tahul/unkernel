@@ -127,6 +127,26 @@ function describeNode(node: KwNode, rttMs: number): string {
 	return `[host] kwnode ${o.name} (${o.arch}): ${o.cores} cores, ${Math.round(o.ramBytes / 2 ** 20)} MiB, GPU ${[o.gpuVk && "Vulkan", o.gpuGl && "GL"].filter(Boolean).join(" + ") || "none"}, ${rttMs.toFixed(1)} ms round trip`;
 }
 
+/**
+ * A lease of remote CPUs as it crosses threads (structured-cloneable):
+ * what the kernel worker needs to start them and to serve the swap disk,
+ * each on its own connection that joins the lease.
+ */
+export interface RemoteLease {
+	url: string;
+	id: number;
+	key: bigint;
+	first: number;
+	cores: number;
+	quantumMs: number;
+	swapBytes: number;
+}
+
+export function leaseOf(r: RemoteCores): RemoteLease {
+	const l = r.node.lease_!;
+	return { url: r.url, id: l.id, key: l.key, first: r.first, cores: r.cores, quantumMs: r.quantumMs, swapBytes: l.swapBytes };
+}
+
 /** A node's cores leased for remote CPUs (KernelConfig.remote). */
 export interface RemoteCores {
 	url: string;
@@ -189,6 +209,13 @@ export class NodeSwapDisk implements BlockDevice {
 	constructor(node: KwNode, size: number) {
 		this.#node = node;
 		this.size = size;
+	}
+
+	/** The swap disk of `lease` on a connection of its own (the kernel worker's). */
+	static async join(lease: RemoteLease): Promise<NodeSwapDisk> {
+		const node = await KwNode.connect(lease.url, { client: "unkernel swap" });
+		await node.join(lease, 0xffff);
+		return new NodeSwapDisk(node, lease.swapBytes);
 	}
 
 	async read(off: number, views: Uint8Array[]): Promise<void> {

@@ -249,7 +249,9 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
   `kw_run()` returns `KW_EV_INTERRUPT` at once and the exit path then
   honours a reschedule.
 - Every CPU yields to its own host (`wasm_yield`, every 20 ms of user code,
-  traps.c). CPU 0's yield serves the devices; a secondary's event loop runs
+  traps.c), except a remote CPU (`KW_REMOTE_CPUS`, node/README.md), whose
+  host's event loop runs during every remote run. CPU 0's yield serves the
+  devices; a secondary's event loop runs
   the engine's housekeeping, without which V8 never finishes collecting the
   JIT modules freed there (js.md, CPU threads). That can take milliseconds,
   so the yield comes after the pending interrupts are taken, and TLB

@@ -32,9 +32,11 @@ const pte_d: u64 = 1 << 7;
 
 const Held = struct { pa: u64, pristine: u64 };
 
-/// Dirty pages that end a RUN early (as KW_EV_BUDGET), so that an EVENT
-/// stays well inside proto.max_frame.
-const max_dirty = 1024;
+/// Where a core sends the DIRTY frames that come before its EVENT or SYNCED.
+pub const Sink = struct {
+    ctx: *anyopaque,
+    send: *const fn (ctx: *anyopaque, frame: []const u8) anyerror!void,
+};
 
 const Space = struct {
     root: u64,
@@ -138,6 +140,12 @@ pub const Core = struct {
 
     fn drop(c: *Core, s: *Space, va: u64) void {
         const h = s.held.fetchRemove(va) orelse return;
+        // The client syncs before it drops a page it may have left dirty here;
+        // never write back a page no longer held.
+        for (s.dirty.items, 0..) |d, i| if (d == va) {
+            _ = s.dirty.swapRemove(i);
+            break;
+        };
         if (c.slot(s, va, false) catch null) |e| e.* = 0;
         c.free.append(c.gpa, h.value.pa) catch {};
         c.free.append(c.gpa, h.value.pristine) catch {};
@@ -216,7 +224,7 @@ pub const Core = struct {
 
     /// Handles one RUN frame (after its 4-byte header) and writes the EVENT
     /// into `out`.
-    pub fn run(c: *Core, io: std.Io, body: []const u8, out: *proto.Builder, chan: u16) !void {
+    pub fn run(c: *Core, io: std.Io, body: []const u8, out: *proto.Builder, chan: u16, sink: Sink) !void {
         c.stats.runs += 1;
         var cur: proto.Cursor = .{ .buf = body };
         const pgd = try cur.int(u64);
@@ -240,8 +248,11 @@ pub const Core = struct {
 
         const icount0 = c.cpu.icount;
         const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+        // A short quantum (a process whose threads run on other CPUs too) is
+        // checked every 2^18 instructions, a long one every 2^24.
+        const chunk: u64 = if (quantum_ns != 0 and quantum_ns < 10 * std.time.ns_per_ms) 1 << 18 else 1 << 24;
         const kind: u32 = while (true) {
-            c.cpu.budget = 1 << 24;
+            c.cpu.budget = chunk;
             const k = kw.kw_run(c.cpu, &c.regs);
             switch (k) {
                 kw.KW_EV_BUDGET => {
@@ -255,7 +266,6 @@ pub const Core = struct {
                 kw.KW_EV_FAULT => {
                     if (!c.localFault(s)) break k;
                     kw.kw_clear_reservation(c.cpu);
-                    if (s.dirty.items.len >= max_dirty) break kw.KW_EV_BUDGET;
                 },
                 else => break k,
             }
@@ -268,15 +278,59 @@ pub const Core = struct {
         try out.int(u64, c.cpu.ev.insn);
         try out.int(u64, c.cpu.icount - icount0);
         try out.bytes(std.mem.asBytes(&c.regs));
-        try out.int(u32, @intCast(s.dirty.items.len));
-        for (s.dirty.items) |va| {
-            const h = s.held.get(va) orelse unreachable;
-            try out.int(u64, va);
-            try out.page(c.bytes(h.pa), c.bytes(h.pristine));
-            @memcpy(c.bytes(h.pristine), c.bytes(h.pa));
-            if (c.slot(s, va, false) catch null) |e| e.* &= ~pte_d;
-            kw.kw_flush_tlb_range(c.cpu, va, va + page);
+        // Lazy: a tick leaves the written pages here; any other event brings them.
+        if (kind == kw.KW_EV_BUDGET and flags & proto.run_lazy != 0) {
+            try out.int(u32, 0);
+            return;
         }
+        try c.writeBack(s, out, chan, sink);
+    }
+
+    /// SYNC: the pages written since the last write-back, as DIRTY frames and
+    /// a SYNCED (`u32 n, pages`) in `out`.
+    pub fn sync(c: *Core, out: *proto.Builder, chan: u16, sink: Sink) !void {
+        try out.reset(.synced, chan);
+        const s = c.cur orelse {
+            try out.int(u32, 0);
+            return;
+        };
+        try c.writeBack(s, out, chan, sink);
+    }
+
+    /// Appends `u32 n, pages` of the dirty pages to `out`, sending full DIRTY
+    /// frames on the way, and makes them clean here.
+    fn writeBack(c: *Core, s: *Space, out: *proto.Builder, chan: u16, sink: Sink) !void {
+        var chunk = try proto.Builder.init(c.gpa, .dirty, chan);
+        defer chunk.deinit();
+        var i: usize = 0;
+        while (i < s.dirty.items.len) {
+            // Everything left fits the final frame: write it there.
+            const left = s.dirty.items.len - i;
+            const final = left * (page + 16) <= proto.dirty_chunk;
+            const b = if (final) out else &chunk;
+            if (!final) try chunk.reset(.dirty, chan);
+            const n_at = b.len();
+            try b.int(u32, 0);
+            var n: u32 = 0;
+            while (i < s.dirty.items.len and (final or chunk.len() < proto.dirty_chunk)) : (i += 1) {
+                const va = s.dirty.items[i];
+                const h = s.held.get(va) orelse continue;
+                try b.int(u64, va);
+                try b.page(c.bytes(h.pa), c.bytes(h.pristine));
+                @memcpy(c.bytes(h.pristine), c.bytes(h.pa));
+                if (c.slot(s, va, false) catch null) |e| e.* &= ~pte_d;
+                kw.kw_flush_tlb_range(c.cpu, va, va + page);
+                n += 1;
+            }
+            b.patch32(n_at, n);
+            if (final) {
+                c.stats.pages_dirty += s.dirty.items.len;
+                s.dirty.clearRetainingCapacity();
+                return;
+            }
+            try sink.send(sink.ctx, chunk.list.items);
+        }
+        try out.int(u32, 0);
         c.stats.pages_dirty += s.dirty.items.len;
         s.dirty.clearRetainingCapacity();
     }

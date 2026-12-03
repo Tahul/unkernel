@@ -28,6 +28,7 @@ import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
+import type { RemoteLease } from "./kwnode-host.ts";
 
 /**
  * A kernel or initrd source that crosses a thread: an absolute URL (the
@@ -56,6 +57,8 @@ export interface WorkerBootSpec {
 	aslr?: boolean;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
+	/** Remote CPUs and swap the owner leased from a kwnode (kwnode-host.ts); the worker's CPU threads and swap disk join it. */
+	remoteLease?: RemoteLease;
 	consoleSize?: { cols: number; rows: number };
 	/** Disk and network specs (devices.ts), built by the worker's registry. */
 	disks?: DiskSpec[];
