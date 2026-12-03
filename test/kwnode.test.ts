@@ -37,9 +37,9 @@ async function freePort(): Promise<number> {
 	return port;
 }
 
-async function startNode(extra = "", env: Record<string, string> = {}): Promise<{ proc: ChildProcess; port: number; log: () => string }> {
+async function startNode(extra = "", env: Record<string, string> = {}, cores = 1): Promise<{ proc: ChildProcess; port: number; log: () => string }> {
 	const port = await freePort();
-	const cfg = writeConfig(`node-${port}.toml`, `cores = 1\nram = "256M"\nlisten = "127.0.0.1:${port}"\ntoken = "${TOKEN}"\nallow_origins = ["https://ok.example"]\n${extra}`);
+	const cfg = writeConfig(`node-${port}.toml`, `cores = ${cores}\nram = "256M"\nlisten = "127.0.0.1:${port}"\ntoken = "${TOKEN}"\nallow_origins = ["https://ok.example"]\n${extra}`);
 	const proc = spawn(kwnodeBin, ["--config", cfg], { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"] });
 	let log = "";
 	proc.stderr!.on("data", (b: Buffer) => (log += b.toString()));
@@ -64,32 +64,52 @@ test("config: refuses what the file or the machine cannot give", { skip }, () =>
 	assert.match(run(`cores = 1\n`).stderr, /token is empty/);
 });
 
-test("handshake, offer, ping, one lease at a time", { skip }, async () => {
-	const n = await startNode();
+test("handshake, offer, ping, leases shared between guests", { skip }, async () => {
+	const n = await startNode("", {}, 2);
+	const MiB = 2 ** 20;
 	try {
 		const url = `ws://127.0.0.1:${n.port}/#token=${TOKEN}`;
 		await assert.rejects(KwNode.connect(`ws://127.0.0.1:${n.port}/#token=wrong`), (e: KwNodeError) => e.code === 2);
 		const a = await KwNode.connect(url, { client: "test-a" });
-		assert.equal(a.offer.cores, 1);
-		assert.equal(a.offer.ramBytes, 256 * 2 ** 20);
+		assert.equal(a.offer.cores, 2);
+		assert.equal(a.offer.ramBytes, 256 * MiB);
 		assert.equal(a.offer.gpuVk, false);
 		assert.equal(a.offer.executor, "native");
 		assert.ok((await a.ping()) < 1000);
-		await assert.rejects(a.lease({ cores: 2 }), (e: KwNodeError) => e.code === 4);
-		const l = await a.lease({ cores: 1, ramBytes: 64 * 2 ** 20 });
-		assert.equal(l.cores, 1);
+		await assert.rejects(a.lease({ cores: 3 }), (e: KwNodeError) => e.code === 4);
+		const la = await a.lease({ cores: 1, ramBytes: 64 * MiB });
+		assert.equal(la.cores, 1);
+		// A second guest is offered what is left, and leases it.
 		const b = await KwNode.connect(url, { client: "test-b" });
-		await assert.rejects(b.lease({ cores: 0 }), (e: KwNodeError) => e.code === 3);
-		await assert.rejects(b.openStream("vk"), (e: KwNodeError) => e.code === 6);
+		assert.equal(b.offer.cores, 1);
+		assert.equal(b.offer.ramBytes, 192 * MiB);
+		await assert.rejects(b.lease({ cores: 1, ramBytes: 256 * MiB }), (e: KwNodeError) => e.code === 3);
+		const lb = await b.lease({ cores: 1, ramBytes: 64 * MiB });
+		assert.notEqual(lb.id, la.id);
+		// A join names its own lease: id and key.
+		const j = await KwNode.connect(url, { client: "test-a CPU" });
+		await j.join(la, 0);
+		const k = await KwNode.connect(url, { client: "test-b CPU" });
+		await assert.rejects(k.join({ id: la.id, key: lb.key }, 0), (e: KwNodeError) => e.code === 6);
+		await k.join(lb, 0);
+		// No cores free: a third guest gets the GPU alone, and nothing without a lease.
+		const c = await KwNode.connect(url, { client: "test-c" });
+		assert.equal(c.offer.cores, 0);
+		await assert.rejects(c.lease({ cores: 1 }), (e: KwNodeError) => e.code === 3);
+		await assert.rejects(c.openStream("vk"), (e: KwNodeError) => e.code === 6);
+		await c.lease({ cores: 0 });
+		// A lease ends with its last connection: its core and memory are free again.
 		a.close();
-		// The lease ends with its connection.
-		let ok = false;
-		for (let i = 0; i < 50 && !ok; i++) {
+		j.close();
+		let freed = false;
+		for (let i = 0; i < 50 && !freed; i++) {
 			await new Promise((r) => setTimeout(r, 20));
-			ok = await b.lease({ cores: 0 }).then(() => true, () => false);
+			const d = await KwNode.connect(url, { client: "test-d" });
+			freed = d.offer.cores === 1 && d.offer.ramBytes === 192 * MiB;
+			d.close();
 		}
-		assert.ok(ok, "the second client gets the lease once the first one leaves");
-		b.close();
+		assert.ok(freed, "the first guest's core and memory are free once it leaves");
+		for (const x of [b, k, c]) x.close();
 	} finally {
 		n.proc.kill();
 	}
@@ -115,8 +135,8 @@ test("browsers: only allowed origins", { skip }, async () => {
 });
 
 test("GPU streams reach the node's renderer and come back", { skip }, async () => {
-	// A stand-in renderer: echoes every byte, upper-cased.
-	const renderer = createServer((s) => s.on("data", (b) => s.write(Buffer.from(b.toString().toUpperCase()))));
+	// A stand-in renderer: echoes every byte, upper-cased; "frame" is answered with 1 MiB at once, as a present's readback.
+	const renderer = createServer((s) => s.on("data", (b) => s.write(b.toString() === "frame" ? Buffer.alloc(1 << 20, 0x66) : Buffer.from(b.toString().toUpperCase()))));
 	await new Promise<void>((r) => renderer.listen(0, "127.0.0.1", r));
 	const rport = (renderer.address() as AddressInfo).port;
 	const n = await startNode(`gpu = true\ngpu_vk = "tcp:127.0.0.1:${rport}"\n`);
@@ -134,6 +154,16 @@ test("GPU streams reach the node's renderer and come back", { skip }, async () =
 		let got = "";
 		while (got.length < 6 + big.length) got += new TextDecoder().decode((await r.read()).value);
 		assert.equal(got, `HELLO ${big.toUpperCase()}`);
+		// A reply comes back whole while the renderer waits for the next request (no byte held back).
+		await w.write(new TextEncoder().encode("frame"));
+		let bytes = 0;
+		const deadline = Date.now() + 10000;
+		while (bytes < 1 << 20 && Date.now() < deadline) {
+			const c = await Promise.race([r.read(), new Promise<null>((res) => setTimeout(() => res(null), deadline - Date.now()))]);
+			if (!c || c.done) break;
+			bytes += c.value!.length;
+		}
+		assert.equal(bytes, 1 << 20, "the whole reply arrives");
 		s.close();
 		node.close();
 	} finally {

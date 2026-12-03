@@ -269,6 +269,8 @@ export interface Options {
 	tsserver: string;
 	tsserverkey: string;
 	tshost: string;
+	/** Resource machines (node=, saved only; config.ts parseNodes()): kwnodes whose cores, memory and GPU the guest uses, one "URL [CORES]" per line. "": none. */
+	node: string;
 	/** A new Tailscale auth key typed in Settings ("": keep the saved one, if any). Not a setting: Reboot saves it in localStorage (tailscale.ts), never in the URL. */
 	tsauthkey: string;
 	/**

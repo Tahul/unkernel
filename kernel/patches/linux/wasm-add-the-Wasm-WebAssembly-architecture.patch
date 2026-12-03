@@ -186,7 +186,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
  arch/wasm/include/asm/kw_emu.h           |  246 +++++
- arch/wasm/include/asm/kwcpu.h            |   80 ++
+ arch/wasm/include/asm/kwcpu.h            |   81 ++
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
  arch/wasm/include/asm/mmu.h              |   21 +
@@ -264,12 +264,12 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/mm/fault.c                     |  408 ++++++++
  arch/wasm/mm/init.c                      |   47 +
  arch/wasm/mm/sigpage.c                   |   63 ++
- arch/wasm/mm/tlb.c                       |  424 ++++++++
+ arch/wasm/mm/tlb.c                       |  450 +++++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10734 insertions(+)
+ 106 files changed, 10761 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1738,7 +1738,7 @@ diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kwcpu.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,81 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU of the running CPU (arch/wasm/mm/tlb.c), and the
@@ -1791,6 +1791,7 @@ new file mode 100644
 +};
 +void kw_remote_note(u64 start, u64 end);
 +void kw_remote_set_shared(bool shared);
++bool kw_mm_shared(struct mm_struct *mm);
 +
 +/*
 + * User pages the kernel wrote through copy_to_user_page() (ptrace's
@@ -9553,7 +9554,7 @@ new file mode 100644
 +#ifdef CONFIG_KW_REMOTE_CPUS
 +		if (kw_cpu_remote() && !step && !prof) {
 +			/* Threads of the mm on other CPUs too: the host's coherent mode. */
-+			kw_remote_set_shared(cpumask_weight(mm_cpumask(current->mm)) > 1);
++			kw_remote_set_shared(kw_mm_shared(current->mm));
 +			ev = wasm_remote_run(cpu, &regs->user);
 +		} else
 +#endif
@@ -10999,7 +11000,7 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/tlb.c
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,450 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU: one per kernel CPU. Its translation cache plays
@@ -11096,12 +11097,19 @@ new file mode 100644
 + */
 +static DEFINE_PER_CPU(int, kw_tlb_lazy);
 +static DEFINE_PER_CPU(int, kw_tlb_stale);
++/*
++ * From enter_lazy_tlb() to the next switch_mm(): kw_loaded_mm stays loaded
++ * here but none of its user code runs (kw_mm_shared()). Unlike kw_tlb_lazy
++ * it stays 0 through kw_yield_to_host(), whose CPU goes on running that mm.
++ */
++static DEFINE_PER_CPU(int, kw_mm_idle);
 +
 +void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
 +{
 +	if (mm != &init_mm) {
 +		/* Flushes of mm stop waiting for this CPU: its node's pages first. */
 +		kw_remote_sync();
++		WRITE_ONCE(*this_cpu_ptr(&kw_mm_idle), 1);
 +		this_cpu_write(kw_tlb_lazy, 1);
 +	}
 +}
@@ -11135,6 +11143,24 @@ new file mode 100644
 +}
 +#endif
 +
++#ifdef CONFIG_KW_REMOTE_CPUS
++/*
++ * Another CPU may run mm's user code now: it is in mm_cpumask and not
++ * idle on it. A CPU that went idle after running mm keeps it loaded
++ * (lazy TLB) and stays in the mask, which alone would make every task
++ * moved to a remote CPU look shared (traps.c, the host's coherent mode).
++ */
++bool kw_mm_shared(struct mm_struct *mm)
++{
++	int self = smp_processor_id(), c;
++
++	for_each_cpu(c, mm_cpumask(mm))
++		if (c != self && !READ_ONCE(per_cpu(kw_mm_idle, c)))
++			return true;
++	return false;
++}
++#endif
++
 +/* mm_context_t.gen: init_mm is 0, every other mm a new number. */
 +atomic64_t kw_mm_gen = ATOMIC64_INIT(0);
 +
@@ -11158,6 +11184,7 @@ new file mode 100644
 +	}
 +#endif
 +#ifdef CONFIG_SMP
++	WRITE_ONCE(*this_cpu_ptr(&kw_mm_idle), 0);
 +	if (next == kw_loaded_mm) {
 +		if (this_cpu_read(kw_tlb_lazy)) {
 +			this_cpu_write(kw_tlb_lazy, 0);

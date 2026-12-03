@@ -19,7 +19,7 @@ const T = {
 	blkRead: 0x30, blkData: 0x31, blkWrite: 0x32, blkDone: 0x33, blkDiscard: 0x34,
 	open: 0x20, opened: 0x21, data: 0x22, close: 0x23,
 } as const;
-const KIND = { vk: 1, gl: 2 } as const;
+const KIND = { vk: 1, gl: 2, smi: 3 } as const;
 /** Stream channels start above the cores' (a guest has at most 32 CPUs). */
 const FIRST_STREAM = 0x100;
 const MAX_DATA = 60 << 10;
@@ -32,6 +32,8 @@ export interface KwNodeOffer {
 	ramBytes: number;
 	gpuVk: boolean;
 	gpuGl: boolean;
+	/** Its nvidia-smi, read-only (node/smi-relay.mjs). */
+	gpuSmi: boolean;
 	executor: "native" | "wasmtime";
 }
 
@@ -238,7 +240,7 @@ export class KwNode {
 		const ramBytes = r.u64();
 		const offer: KwNodeOffer = {
 			cores, ramBytes, name: r.str(), arch: r.str(),
-			gpuVk: !!(flags & 1), gpuGl: !!(flags & 2), executor: flags & 8 ? "wasmtime" : "native",
+			gpuVk: !!(flags & 1), gpuGl: !!(flags & 2), gpuSmi: !!(flags & 16), executor: flags & 8 ? "wasmtime" : "native",
 		};
 		const node = new KwNode(ws, offer, net);
 		ws.onmessage = (e) => node.#receive(new Uint8Array(e.data as ArrayBuffer));
@@ -375,8 +377,8 @@ export class KwNode {
 		if (!this.#closed) this.#send(new Writer(T.interrupt, chan).bytes());
 	}
 
-	/** A byte stream to the node's Vulkan (vk/PROTOCOL.md) or vtest (gl/bridge) renderer. */
-	async openStream(kind: "vk" | "gl"): Promise<KwNodeStream> {
+	/** A byte stream to the node's Vulkan (vk/PROTOCOL.md) or vtest (gl/bridge) renderer, or its nvidia-smi relay. */
+	async openStream(kind: "vk" | "gl" | "smi"): Promise<KwNodeStream> {
 		const chan = this.#nextChan++;
 		if (this.#nextChan > 0xffff) this.#nextChan = FIRST_STREAM;
 		let ctl!: ReadableStreamDefaultController<Uint8Array>;

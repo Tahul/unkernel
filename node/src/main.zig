@@ -18,11 +18,10 @@ var io: std.Io = undefined;
 var cfg: config.Config = .{};
 var net_sim: proto.NetSim = .{};
 
-/// One lease at a time (node/PROTOCOL.md, LEASE and JOIN): the session
-/// that leased and the sessions that joined it hold it; it ends with the
-/// last of them.
-var lease_mutex: std.Io.Mutex = .init;
-var lease: struct {
+/// A guest's lease (node/PROTOCOL.md, LEASE and JOIN): the session that
+/// leased and the sessions that joined it hold it; it ends with the last of
+/// them. Several guests lease at once, within the configured cores and ram.
+const Lease = struct {
     active: bool = false,
     id: u32 = 0,
     key: u64 = 0,
@@ -32,12 +31,34 @@ var lease: struct {
     joined: [32]bool = @splat(false),
     /// The swap store (BLK_*), any session of the lease may use it.
     store: ?swap.Store = null,
-} = .{};
-/// Held around every use of lease.store.
-var store_mutex: std.Io.Mutex = .init;
+    /// Held around every use of store.
+    store_mutex: std.Io.Mutex = .init,
+};
+const max_leases = 32;
+/// Held around leases (not their stores).
+var lease_mutex: std.Io.Mutex = .init;
+var leases: [max_leases]Lease = @splat(.{});
 /// JOIN's core for a member without one (the swap disk's connection).
 const no_core: u16 = 0xffff;
 var lease_seq: u32 = 0;
+
+/// The cores and memory no lease holds (lease_mutex held).
+fn freeLocked() struct { cores: u16, ram: u64 } {
+    var cores: u16 = cfg.cores;
+    var ram: u64 = cfg.ram;
+    for (&leases) |*l| if (l.active) {
+        cores -|= l.cores;
+        ram -|= l.ram;
+    };
+    return .{ .cores = cores, .ram = ram };
+}
+
+fn freeNow() struct { cores: u16, ram: u64 } {
+    lease_mutex.lockUncancelable(io);
+    defer lease_mutex.unlock(io);
+    const f = freeLocked();
+    return .{ .cores = f.cores, .ram = f.ram };
+}
 
 fn log(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
@@ -184,6 +205,8 @@ const Session = struct {
     leased_cores: u16 = 0,
     leased_ram: u64 = 0,
     leased: bool = false,
+    /// Its lease in `leases` (while leased).
+    lease: *Lease = undefined,
     /// The channels (cores) this session may RUN: [chan_lo, chan_hi).
     chan_lo: u16 = 0,
     chan_hi: u16 = 0,
@@ -247,21 +270,24 @@ fn serve(gpa: std.mem.Allocator, stream: std.Io.net.Stream) void {
     for (s.execs) |e| if (e) |ex| ex.quit();
     for (s.cores) |c| if (c) |core| core.deinit();
     if (s.leased) {
+        const l = s.lease;
         lease_mutex.lockUncancelable(io);
         if (s.joined_core) |jc| if (jc != no_core) {
-            lease.joined[jc] = false;
+            l.joined[jc] = false;
         };
-        lease.sessions -= 1;
-        const ended = lease.sessions == 0;
+        l.sessions -= 1;
+        const ended = l.sessions == 0;
+        const id = l.id;
         if (ended) {
-            lease.active = false;
-            store_mutex.lockUncancelable(io);
-            if (lease.store) |*st| st.deinit();
-            lease.store = null;
-            store_mutex.unlock(io);
+            l.store_mutex.lockUncancelable(io);
+            if (l.store) |*st| st.deinit();
+            l.store = null;
+            l.store_mutex.unlock(io);
+            l.active = false;
         }
+        const f = freeLocked();
         lease_mutex.unlock(io);
-        if (ended) log("lease ended", .{});
+        if (ended) log("lease {d} ended ({d} cores, {d} MiB free)", .{ id, f.cores, f.ram >> 20 });
     }
 }
 
@@ -286,15 +312,18 @@ fn session(s: *Session) !void {
     if (!tokenOk(token)) return s.sendErr(.auth, 0, "bad token");
     log("client {s} connected", .{client});
     {
+        // What no lease holds now: a guest leases at most that.
+        const free = freeNow();
         var b = try proto.Builder.init(s.gpa, .offer, 0);
         defer b.deinit();
         try b.int(u16, proto.version);
-        try b.int(u16, cfg.cores);
+        try b.int(u16, free.cores);
         var flags: u32 = proto.offer_exec_native;
         if (cfg.gpu) flags |= proto.offer_gpu_vk;
         if (cfg.gpu and cfg.gpu_gl.len != 0) flags |= proto.offer_gpu_gl;
+        if (cfg.gpu and cfg.gpu_smi.len != 0) flags |= proto.offer_gpu_smi;
         try b.int(u32, flags);
-        try b.int(u64, cfg.ram);
+        try b.int(u64, free.ram);
         try b.str(cfg.name);
         try b.str(@tagName(builtin.cpu.arch));
         try s.send(b.list.items);
@@ -326,29 +355,40 @@ fn session(s: *Session) !void {
                     continue;
                 }
                 lease_mutex.lockUncancelable(io);
-                const busy = lease.active;
-                if (!busy) {
+                const free = freeLocked();
+                // 0 ram with cores: all the memory free now.
+                const want_ram = if (ram == 0 and cores != 0) free.ram else ram;
+                var slot: ?*Lease = null;
+                for (&leases) |*l| if (!l.active) {
+                    slot = l;
+                    break;
+                };
+                const fits = cores <= free.cores and want_ram <= free.ram and (cores == 0 or want_ram != 0);
+                if (slot != null and fits) {
                     lease_seq += 1;
-                    lease = .{ .active = true, .id = lease_seq, .key = randomKey(), .cores = cores, .ram = if (ram == 0 and cores != 0) cfg.ram else ram, .sessions = 1 };
+                    slot.?.* = .{ .active = true, .id = lease_seq, .key = randomKey(), .cores = cores, .ram = want_ram, .sessions = 1 };
                 }
                 const id = lease_seq;
-                const key = lease.key;
                 lease_mutex.unlock(io);
-                if (busy) {
-                    s.sendErr(.busy, 0, "this node is leased to another guest");
+                if (slot == null or !fits) {
+                    var msg: [160]u8 = undefined;
+                    s.sendErr(.busy, 0, if (slot == null) "this node has too many guests" else std.fmt.bufPrint(&msg, "other guests lease this node: {d} cores and {d} MiB are free", .{ free.cores, free.ram >> 20 }) catch "other guests lease this node");
                     continue;
                 }
+                const l = slot.?;
+                const key = l.key;
+                s.lease = l;
                 s.leased = true;
                 s.leased_cores = cores;
-                s.leased_ram = if (ram == 0 and cores != 0) cfg.ram else ram;
+                s.leased_ram = want_ram;
                 s.chan_hi = cores;
                 // The cores' page caches first; what is left is the swap store.
                 const cache = @min(s.leased_ram, @as(u64, cores) * proto.core_cache);
                 const swap_bytes = (s.leased_ram - cache) & ~@as(u64, proto.page_size - 1);
                 if (swap_bytes != 0) {
-                    store_mutex.lockUncancelable(io);
-                    lease.store = swap.Store.init(std.heap.page_allocator, swap_bytes);
-                    store_mutex.unlock(io);
+                    l.store_mutex.lockUncancelable(io);
+                    l.store = swap.Store.init(std.heap.page_allocator, swap_bytes);
+                    l.store_mutex.unlock(io);
                 }
                 log("lease {d}: {d} cores, {d} MiB ({d} MiB of it swap)", .{ id, cores, s.leased_ram >> 20, swap_bytes >> 20 });
                 try out.reset(.leased, 0);
@@ -370,19 +410,27 @@ fn session(s: *Session) !void {
                     continue;
                 }
                 lease_mutex.lockUncancelable(io);
-                const ok = lease.active and lease.id == id and lease.key == key and
-                    (core == no_core or (core < lease.cores and !lease.joined[core]));
+                var found: ?*Lease = null;
+                for (&leases) |*l| if (l.active and l.id == id and l.key == key) {
+                    found = l;
+                    break;
+                };
+                const ok = if (found) |l| core == no_core or (core < l.cores and !l.joined[core]) else false;
+                var cores: u16 = 0;
+                var ram: u64 = 0;
                 if (ok) {
-                    if (core != no_core) lease.joined[core] = true;
-                    lease.sessions += 1;
+                    const l = found.?;
+                    if (core != no_core) l.joined[core] = true;
+                    l.sessions += 1;
+                    cores = l.cores;
+                    ram = l.ram;
                 }
-                const cores = lease.cores;
-                const ram = lease.ram;
                 lease_mutex.unlock(io);
                 if (!ok) {
                     s.sendErr(.no_lease, 0, "no such lease or core");
                     continue;
                 }
+                s.lease = found.?;
                 s.leased = true;
                 s.joined_core = core;
                 s.leased_cores = cores;
@@ -474,9 +522,10 @@ fn blk(s: *Session, t: proto.Type, body: []const u8, out: *proto.Builder) !void 
     const id = try c.int(u32);
     const off = try c.int(u64);
     const len = try c.int(u32);
-    store_mutex.lockUncancelable(io);
-    defer store_mutex.unlock(io);
-    const st = if (lease.store) |*x| x else {
+    const l = s.lease;
+    l.store_mutex.lockUncancelable(io);
+    defer l.store_mutex.unlock(io);
+    const st = if (l.store) |*x| x else {
         try out.reset(if (t == .blk_read) .blk_data else .blk_done, 0);
         try out.int(u32, id);
         try out.int(i32, -19); // ENODEV
@@ -624,6 +673,7 @@ fn openRelay(s: *Session, chan: u16, body: []const u8) !void {
     const target = switch (kind) {
         .vk => if (cfg.gpu) cfg.gpu_vk else "",
         .gl => if (cfg.gpu) cfg.gpu_gl else "",
+        .smi => if (cfg.gpu) cfg.gpu_smi else "",
         _ => "",
     };
     const stream = if (std.mem.startsWith(u8, target, "unix:")) blk: {
@@ -658,9 +708,12 @@ fn pumpRelay(s: *Session, chan: u16, relay: *Relay) void {
     frame[1] = 0;
     std.mem.writeInt(u16, frame[2..4], chan, .little);
     while (true) {
-        var vec: [1][]u8 = .{frame[4..]};
-        const n = rd.interface.readVec(&vec) catch break;
-        if (n == 0) continue;
+        // What is buffered goes at once; the socket is read only when nothing
+        // is (readVec would hold a reply's tail until the renderer sent more).
+        const got = rd.interface.peekGreedy(1) catch break;
+        const n = @min(got.len, frame.len - 4);
+        @memcpy(frame[4..][0..n], got[0..n]);
+        rd.interface.toss(n);
         s.send(frame[0 .. 4 + n]) catch break;
     }
     frame[0] = @intFromEnum(proto.Type.close);

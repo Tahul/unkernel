@@ -29,7 +29,7 @@ import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
-import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
+import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, nodeHost, vkAdapterBlocker } from "./config.ts";
 import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
@@ -1937,6 +1937,8 @@ export function start(): void {
 			bluetooth: true,
 			// A USB root hub, for WebUSB devices attached later (usb.ts); nothing until one is.
 			usb: true,
+			// Resource machines (Settings, Machine: config.ts node=): their cores after this load's CPUs, their memory as swap, a GPU.
+			...(cfg.nodes.length ? { nodes: cfg.nodes } : {}),
 		};
 		// The network: Wisp (net.ts), as a spec in worker mode or with the Tailscale node (which runs on
 		// this thread in both modes; the SDK bridges its packets to the worker), else a NetStack here.
@@ -2031,6 +2033,11 @@ export function start(): void {
 			// The distro image (worker mode opens it in the worker): not a reason to try one CPU.
 			if (/^distro: /.test((e as Error)?.message ?? "")) throw tag(e, "distro", "kernel");
 			const be = e instanceof BootError ? e : undefined;
+			// The resource machine refused or is unreachable: not a reason to try one CPU (it would fail the same way).
+			if ((e as Error)?.name === "KwNodeError") {
+				const why = `resource machine: ${(e as Error).message.replace(/#token=[^\s)]*/g, "#token=…")} (Settings, Machine)`;
+				throw tag(new Error(why), "boot", "boot");
+			}
 			// A default worker that could not start (its JSPI, the module): the page's thread, one CPU.
 			if (cfg.worker && !cfg.workerAsked && be?.stage === "support" && bootUpOnce(`the kernel worker did not start (${be.message})`, false, true)) return;
 			// Several CPUs that did not start (the worker, its JSPI, the shared memory): one CPU.
@@ -2110,6 +2117,12 @@ export function start(): void {
 					: "the kernel worker could not start CPU threads (the Kernel log says why): the SMP kernel runs on one CPU");
 			ui.hostLog(`[host] SMP kernel on ${got} CPU${got > 1 ? "s" : ""} (${cfg.cpus} asked)`);
 			if (got < cfg.cpus) ui.toast(`Running on ${got} CPU${got > 1 ? "s" : ""}: the worker could not start more`);
+		}
+		if (cfg.node) {
+			const list = cfg.nodes.map((n) => `${nodeHost(n.url)} (${n.cores === 0 ? "no cores" : n.cores === undefined ? "all free cores" : `${n.cores} cores`}${n.gpu ? ", GPU" : ""})`).join(", ");
+			const got = vm.stats().cpus - cfg.cpus;
+			ui.check("node", "Resource machines", cfg.nodes.length && !cfg.nodeWhy ? "pass" : "warn", cfg.nodes.length ? `${list}; ${got > 0 ? `CPUs ${cfg.cpus}-${cfg.cpus + got - 1}` : "no remote CPUs"}` : "not used",
+				cfg.nodeWhy ?? "their cores after this page's CPUs, in order (isolated: taskset -c N runs work there), their memory as swap; the Kernel log has each lease");
 		}
 		const booted = vm;
 		KW.jitStats = () => booted.stats().jit;

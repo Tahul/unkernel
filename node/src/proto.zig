@@ -57,6 +57,7 @@ pub const offer_gpu_vk: u32 = 1 << 0;
 pub const offer_gpu_gl: u32 = 1 << 1;
 pub const offer_exec_native: u32 = 1 << 2;
 pub const offer_exec_wasmtime: u32 = 1 << 3;
+pub const offer_gpu_smi: u32 = 1 << 4;
 
 /// Each leased core's page cache; the rest of a lease's memory is its swap store.
 pub const core_cache: u64 = 256 << 20;
@@ -69,7 +70,7 @@ pub const run_lazy: u32 = 1 << 1;
 pub const dirty_chunk: usize = 4 << 20;
 
 /// OPEN kinds.
-pub const Kind = enum(u8) { vk = 1, gl = 2, _ };
+pub const Kind = enum(u8) { vk = 1, gl = 2, smi = 3, _ };
 
 /// Page permission byte (RUN pages).
 pub const perm_r: u8 = 1;
@@ -296,13 +297,16 @@ pub const NetSim = struct {
 // ---- transport --------------------------------------------------------------------
 
 /// One connection: raw (`[u32 len][frame]` after the magic) or a WebSocket
-/// (one binary message per frame). Counts what it moves.
+/// (one binary message per frame, which a browser may split into several
+/// WebSocket frames). Counts what it moves.
 pub const Conn = struct {
     io: std.Io,
     stream: std.Io.net.Stream,
     reader: std.Io.net.Stream.Reader,
     writer: std.Io.net.Stream.Writer,
     ws: ?std.http.Server.WebSocket = null,
+    /// A fragmented WebSocket message, joined (max_frame; allocated at the first one).
+    msg: ?[]u8 = null,
     net: NetSim = .{},
     frames_out: u64 = 0,
     frames_in: u64 = 0,
@@ -345,16 +349,7 @@ pub const Conn = struct {
     }
 
     fn recvAny(c: *Conn) ![]const u8 {
-        if (c.ws) |*ws| {
-            while (true) {
-                const m = try ws.readSmallMessage();
-                switch (m.opcode) {
-                    .binary => return m.data,
-                    .ping => try ws.writeMessage(m.data, .pong),
-                    else => return error.UnexpectedMessage,
-                }
-            }
-        }
+        if (c.ws) |*ws| return readWsMessage(ws.input, &c.msg, ws);
         const r = &c.reader.interface;
         const n = try r.takeInt(u32, .little);
         if (n > max_frame) return error.FrameTooLarge;
@@ -363,8 +358,58 @@ pub const Conn = struct {
 
     pub fn close(c: *Conn) void {
         c.stream.close(c.io);
+        if (c.msg) |m| std.heap.page_allocator.free(m);
+        c.msg = null;
     }
 };
+
+/// The next binary WebSocket message from a client (masked frames): one
+/// frame's payload in `in`'s buffer, or its fragments joined in `msg`.
+/// Answers pings on `ws` (none: ignored), skips pongs. Valid until the next call.
+fn readWsMessage(in: *std.Io.Reader, msg: *?[]u8, ws: ?*std.http.Server.WebSocket) ![]const u8 {
+    const WS = std.http.Server.WebSocket;
+    var have: usize = 0;
+    var started = false;
+    while (true) {
+        const h = try in.takeArray(2);
+        const h0: WS.Header0 = @bitCast(h[0]);
+        const h1: WS.Header1 = @bitCast(h[1]);
+        if (!h1.mask) return error.MissingMaskBit;
+        const len: usize = switch (h1.payload_len) {
+            .len16 => try in.takeInt(u16, .big),
+            .len64 => std.math.cast(usize, try in.takeInt(u64, .big)) orelse return error.FrameTooLarge,
+            else => @intFromEnum(h1.payload_len),
+        };
+        if (len > max_frame) return error.FrameTooLarge;
+        const mask = (try in.takeArray(4)).*;
+        const payload = try in.take(len);
+        for (payload, 0..) |*b, i| b.* ^= mask[i & 3];
+        switch (h0.opcode) {
+            .ping => {
+                if (ws) |w| try w.writeMessage(payload, .pong);
+                continue;
+            },
+            .pong => continue,
+            .connection_close => return error.ConnectionClose,
+            .binary => {
+                if (started) return error.UnexpectedMessage;
+                if (h0.fin) return payload;
+                started = true;
+            },
+            .continuation => if (!started) return error.UnexpectedMessage,
+            else => return error.UnexpectedMessage,
+        }
+        if (have + len > max_frame) return error.FrameTooLarge;
+        const buf = msg.* orelse b: {
+            const m = try std.heap.page_allocator.alloc(u8, max_frame);
+            msg.* = m;
+            break :b m;
+        };
+        @memcpy(buf[have..][0..len], payload);
+        have += len;
+        if (h0.fin) return buf[0..have];
+    }
+}
 
 /// Small round trips matter more than packet counts here.
 pub fn setNoDelay(stream: std.Io.net.Stream) void {
@@ -404,6 +449,32 @@ test "page encodings round-trip" {
     try c.page(&out);
     try std.testing.expectEqualSlices(u8, &q, &out);
     try std.testing.expectEqual(c.buf.len, c.pos);
+}
+
+test "WebSocket messages: whole, fragmented, with a ping between" {
+    const mask = [4]u8{ 0x11, 0x22, 0x33, 0x44 };
+    var wire: [64]u8 = undefined;
+    var n: usize = 0;
+    const frame = struct {
+        fn add(w: []u8, at: *usize, b0: u8, data: []const u8, m: [4]u8) void {
+            w[at.*] = b0;
+            w[at.* + 1] = 0x80 | @as(u8, @intCast(data.len));
+            @memcpy(w[at.* + 2 ..][0..4], &m);
+            for (data, 0..) |d, i| w[at.* + 6 + i] = d ^ m[i & 3];
+            at.* += 6 + data.len;
+        }
+    };
+    frame.add(&wire, &n, 0x82, "whole", mask); // binary, fin
+    frame.add(&wire, &n, 0x02, "frag", mask); // binary, not fin
+    frame.add(&wire, &n, 0x89, "p", mask); // ping between fragments
+    frame.add(&wire, &n, 0x00, "men", mask); // continuation
+    frame.add(&wire, &n, 0x80, "ted", mask); // continuation, fin
+    var in: std.Io.Reader = .fixed(wire[0..n]);
+    var msg: ?[]u8 = null;
+    defer if (msg) |m| std.heap.page_allocator.free(m);
+    try std.testing.expectEqualStrings("whole", try readWsMessage(&in, &msg, null));
+    try std.testing.expectEqualStrings("fragmented", try readWsMessage(&in, &msg, null));
+    try std.testing.expectError(error.EndOfStream, readWsMessage(&in, &msg, null));
 }
 
 test "KWNODE_NET parsing" {

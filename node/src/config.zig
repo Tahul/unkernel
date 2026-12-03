@@ -19,6 +19,9 @@ pub const Config = struct {
     /// The vtest stream server for remote OpenGL (test/gl/stream-relay.js),
     /// "tcp:HOST:PORT" or "unix:PATH"; empty: no GL.
     gpu_gl: []const u8 = "",
+    /// The nvidia-smi relay (node/smi-relay.mjs), "tcp:HOST:PORT" or
+    /// "unix:PATH"; empty: none.
+    gpu_smi: []const u8 = "",
     listen: []const u8 = "0.0.0.0:7443",
     /// The secret every client presents in its hello; empty refuses all.
     token: []const u8 = "",
@@ -66,6 +69,8 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, diag: *Diag) Error!Conf
             c.gpu_vk = try string(arena, val, diag);
         } else if (std.mem.eql(u8, key, "gpu_gl")) {
             c.gpu_gl = try string(arena, val, diag);
+        } else if (std.mem.eql(u8, key, "gpu_smi")) {
+            c.gpu_smi = try string(arena, val, diag);
         } else if (std.mem.eql(u8, key, "listen")) {
             c.listen = try string(arena, val, diag);
         } else if (std.mem.eql(u8, key, "token")) {

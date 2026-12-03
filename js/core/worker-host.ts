@@ -1239,7 +1239,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		if (compileHere) {
 			const t0 = performance.now();
 			progress({ stage: "compile" });
-			kernel = await loadKernelModule(src, { what: "kernel", readFile: platform.readFile, onProgress: progress, signal, smp: (opts.cpus ?? 1) > 1 || !!opts.remoteLease });
+			kernel = await loadKernelModule(src, { what: "kernel", readFile: platform.readFile, onProgress: progress, signal, smp: (opts.cpus ?? 1) > 1 || !!opts.remoteLeases?.length });
 			compileMs = performance.now() - t0;
 			progress({ stage: "compiled", ms: compileMs, memory64: moduleIsMemory64(kernel) });
 		} else [kernel, kernelTransfer] = await toWorkerSource(src, platform, "kernel", progress, signal);
@@ -1268,7 +1268,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			memory64: opts.memory64,
 			jit: opts.jit,
 			cpus: opts.cpus,
-			remoteLease: opts.remoteLease,
+			remoteLeases: opts.remoteLeases,
 			consoleSize: opts.consoleSize,
 			statsIntervalMs: STATS_INTERVAL_MS,
 			compileMs,
