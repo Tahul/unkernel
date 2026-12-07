@@ -633,9 +633,11 @@ MTU = 1220
 PostUp = wg set %i private-key /etc/wireguard/kwmesh.key
 PostUp = ip link set tailscale0 txqueuelen 4000
 PostUp = ip route add unreachable 10.88.0.0/16
+PostUp = iptables -I OUTPUT -o %i -m cgroup --path system.slice/tailscaled.service -j DROP
 PostUp = iptables -t nat -I POSTROUTING -s 10.88.0.0/16 -d 10.88.0.0/16 -j RETURN
 PostUp = iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 PostDown = ip route del unreachable 10.88.0.0/16
+PostDown = iptables -D OUTPUT -o %i -m cgroup --path system.slice/tailscaled.service -j DROP
 PostDown = iptables -t nat -D POSTROUTING -s 10.88.0.0/16 -d 10.88.0.0/16 -j RETURN
 PostDown = iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
@@ -654,6 +656,13 @@ What each setting does:
   and containers of the node do not change.
 - The `RETURN` rule comes before Docker's masquerade. It keeps the source
   address of traffic between kw networks.
+- The `OUTPUT` drop keeps Tailscale out of the mesh it carries.
+  tailscaled offers the other nodes this node's kw bridge address
+  (10.88.N.1) as one of its own, and from them it is reachable through
+  `kwmesh`: every 69 s Tailscale tried it, found it working, and sent the
+  link through itself for 6.2 s, until it gave the address up (2026-12-07,
+  ipseity to power-gpu: 6.2 s with no packet every 69 s, `/kw` stalled 7 s;
+  with the rule, none in 160 s).
 - The `unreachable` route makes an address outside every node's /24 fail
   at once. Without it, the packet leaves by the default route and times
   out.

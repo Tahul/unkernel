@@ -181,9 +181,10 @@ power-gpu's `/usr/local/bin/kwapp` was mode 644 (changed 04:15 UTC):
 node killed and the guest killed, the guest holding a file open and
 writing; ipseity's stat, read and append of the same files every second,
 and the head starting programs in a new directory there every 3 s): no
-stall from the fault. ipseity's /kw stalls 7.0-7.4 s about every 69 s
+stall from the fault. ipseity's /kw stalled 7.0-7.4 s about every 69 s
 with no fault at all (a 150 s baseline: at 12.6, 81.8, 150.8 s); that
 made 2 of 40 head starts per run take 4.5-7.5 s (the head's `mkdir -p`).
+The cause was the link, not NFS (fixed: node/README.md, kwmesh).
 One start with `--on t-ipseity` got "no answer within 30000 ms" at
 05:06: power-gpu, ipseity's NFS server, was rebooting then (below), and
 the head's `mkdir -p` in ipseity's /kw waited.
@@ -309,8 +310,10 @@ the tables.
 Also seen, by design or out of scope: a lost remote CPU stays lost
 (SIGILL, no hotplug); a 10 s partition can lose the head's programs (its
 3-poll rule against TCP's backoff); the guest's `gl` forwarder retries a
-lost node every second for ever (one log line each); ipseity's /kw stalls
-7 s every 69 s; Docker containers outlive the CLI that started them.
+lost node every second for ever (one log line each); Docker containers
+outlive the CLI that started them. ipseity's /kw stalls (7 s every 69 s)
+were Tailscale routing itself through the kw mesh, fixed since
+(node/README.md, kwmesh).
 
 ### Not proven
 
