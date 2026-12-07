@@ -5,7 +5,8 @@
 // builtins) and prints its first 20 bytes, an ELF header's machine or a
 // script. Lookups of a name are kept per node (Lookups): 60 s when found,
 // 5 s when not (a program installed since is found soon); a path is looked
-// up each time. The node drops its Lookups when it connects again, and the
+// up each time. Placements at once of a name share its lookup in flight (a
+// burst of N cost N lookups per node before). The node drops its Lookups when it connects again, and the
 // registry forgets a command whose run failed to start.
 
 import { execRun } from "./exec.ts";
@@ -31,6 +32,23 @@ echo "$p"; od -An -tx1 -N20 < "$p"`;
 /** A node's kept lookups of command names, by PATH. */
 export class Lookups {
 	#map = new Map<string, { until: number; found: Found | null }>();
+	#inflight = new Map<string, Promise<Found | null>>();
+
+	/** The lookup of `cmd` under `path` in progress, if any. */
+	inflight(path: string, cmd: string): Promise<Found | null> | undefined {
+		return this.#inflight.get(`${path}\0${cmd}`);
+	}
+
+	/** `p` is the lookup of `cmd` under `path` until it settles. */
+	track(path: string, cmd: string, p: Promise<Found | null>): Promise<Found | null> {
+		const key = `${path}\0${cmd}`;
+		this.#inflight.set(key, p);
+		const done = () => {
+			if (this.#inflight.get(key) === p) this.#inflight.delete(key);
+		};
+		p.then(done, done);
+		return p;
+	}
 
 	get(path: string, cmd: string): Found | null | undefined {
 		const key = `${path}\0${cmd}`;
@@ -72,8 +90,14 @@ export function fileArch(b: number[]): string {
 /** Where `link` finds `cmd` with `path` as PATH (a relative path from `cwd` when that is in /kw), or null. */
 export async function resolve(link: HeadNode, cmd: string, cwd: string, path: string): Promise<Found | null> {
 	const named = !cmd.includes("/");
-	const hit = named ? link.lookups.get(path, cmd) : undefined;
+	if (!named) return lookup(link, cmd, cwd, path);
+	const hit = link.lookups.get(path, cmd);
 	if (hit !== undefined) return hit;
+	return link.lookups.inflight(path, cmd) ?? link.lookups.track(path, cmd, lookup(link, cmd, cwd, path));
+}
+
+async function lookup(link: HeadNode, cmd: string, cwd: string, path: string): Promise<Found | null> {
+	const named = !cmd.includes("/");
 	const inKw = cwd === "/kw" || cwd.startsWith("/kw/");
 	const r = await execRun((request) => link.exec(request), { argv: ["sh", "-c", RESOLVE, "kwplace", cmd], env: { PATH: path }, cwd: !named && !cmd.startsWith("/") && inKw ? cwd : "/" }, RESOLVE_MS);
 	if (r.error) throw new Error(r.error);

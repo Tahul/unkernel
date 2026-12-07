@@ -88,3 +88,10 @@ test("place: starts placed at once spread over equal nodes (reservations)", asyn
 	await place([a, b], ["amd"], "/", env, {}, DEFAULT_WEIGHTS);
 	assert.equal(a.reserved.cores + b.reserved.cores, 8);
 });
+
+test("place: a burst of placements of one command shares its lookup on each node", async () => {
+	const amd = node("amd64");
+	const ps = await Promise.all(Array.from({ length: 20 }, () => place([amd], ["amd"], "/", env, {}, DEFAULT_WEIGHTS)));
+	assert.ok(ps.every((p) => p.node === "amd64"));
+	assert.equal(amd.runs.length, 1, "one lookup for the 20");
+});
