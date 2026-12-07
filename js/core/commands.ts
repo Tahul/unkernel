@@ -23,15 +23,17 @@
 // little-endian). Guest -> host: ARG (10: one argument, the name first),
 // ENV (11: KEY=VALUE), then START (1: u16 version, u16 ttys (bit 0 stdin, 1
 // stdout, 2 stderr), u16 rows, cols, u32 pid, uid, gid, the working
-// directory), DATA (2: stdin) or EOF (7: stdin ended), one per STDIN. Host
+// directory), DATA (2: stdin) or EOF (7: stdin ended), one per STDIN,
+// SIGNAL (12: HUP, INT, QUIT or TERM came, its name without "SIG"). Host
 // -> guest: STDIN (9: read stdin once), DATA (2: stdout), STDERR (8),
 // EXIT (4: u8 how (0 exit, 1 signal), u8 status, a signal's name without
-// "SIG"), ERROR (5: a message; the guest exits 127). kwcmd
-// catches no signal: when the guest process is killed the connection ends,
-// and the handler's `signal` aborts. A change goes in kwcmd.c too.
+// "SIG"), ERROR (5: a message; the guest exits 127). A SIGNAL goes to the
+// handler's onSignal() listeners; with none, the guest process ends by it
+// (EXIT) and the handler's `signal` aborts, as when the guest process is
+// killed (the connection ends). A change goes in kwcmd.c too.
 
 import { guestRun, KWBOX, noKwbox } from "./mounts.ts";
-import { PtyError, TTY_FLAG_CRITICAL, TTY_SIGNALS, TtyFrameParser, encodeTtyFrame, type ExecResult } from "./tty.ts";
+import { PtyError, TTY_FLAG_CRITICAL, TTY_SIGNALS, TtyFrameParser, encodeTtyFrame, type ExecResult, type TtyFrame } from "./tty.ts";
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import { errorText } from "./output.ts";
 
@@ -49,6 +51,7 @@ const CMD_STDERR = 8;
 const CMD_STDIN = 9;
 const CMD_ARG = 10;
 const CMD_ENV = 11;
+const CMD_SIGNAL = 12;
 const START_SIZE = 20;
 /** The most the host puts in one DATA or STDERR frame. */
 const MAX_WRITE = 16384;
@@ -90,6 +93,13 @@ export interface HostCommandContext {
 	readonly stderr: WritableStream<Uint8Array | string>;
 	/** Aborts when the guest process is gone before the handler returned (killed, Ctrl-C, a closed pipe, the kernel exited). */
 	readonly signal: AbortSignal;
+	/**
+	 * Takes the guest process's HUP, INT, QUIT and TERM ("INT" for Ctrl-C)
+	 * while `fn` is registered: the process keeps running, and the handler
+	 * decides. Without a listener a signal ends the process by it and
+	 * aborts `signal`. Returns the unregister function.
+	 */
+	onSignal?(fn: (name: string) => void): () => void;
 }
 
 /** What a host command returns (see HostCommand). */
@@ -220,17 +230,57 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		gone = true;
 		ac.abort(new Error(`${name}: the guest process is gone`));
 	});
+	// The guest's frames as they come: SIGNAL to its listeners, the rest (stdin's) queued for the stream.
+	const listeners = new Set<(name: string) => void>();
+	const queued: TtyFrame[] = [];
+	let wake = null as (() => void) | null;
+	let eof = false;
+	/** A stdin read is waiting for the guest's DATA or EOF. */
+	let pulling = false;
+	void (async () => {
+		for (let f = await next(); f; f = await next()) {
+			if (f.type !== CMD_SIGNAL) {
+				queued.push(f);
+				wake?.();
+				continue;
+			}
+			const sig = dec.decode(f.payload);
+			if (!(TTY_SIGNALS as readonly string[]).includes(sig)) continue;
+			if (listeners.size) {
+				// kwcmd stopped reading stdin at the signal: a read in progress asks again.
+				if (pulling) send(encodeTtyFrame(CMD_STDIN)).catch(() => {});
+				for (const fn of [...listeners]) fn(sig);
+			} else if (!gone) {
+				// As before kwcmd passed signals on: the process ends by it.
+				gone = true;
+				send(encodeTtyFrame(CMD_EXIT, Uint8Array.of(1, 0, ...enc.encode(sig)))).catch(() => {});
+				ac.abort(new Error(`${name}: SIG${sig}`));
+			}
+		}
+		eof = true;
+		wake?.();
+	})();
+	const nextQueued = async (): Promise<TtyFrame | undefined> => {
+		while (!queued.length && !eof) await new Promise<void>((r) => (wake = r));
+		wake = null;
+		return queued.shift();
+	};
 	let ended = false;
 	const stdin = new ReadableStream<Uint8Array>({
 		pull: async (c) => {
 			if (!ended) send(encodeTtyFrame(CMD_STDIN)).catch(() => {});
-			while (!ended) {
-				const f = await next();
-				if (!f || f.type === CMD_EOF) ended = true;
-				else if (f.type === CMD_DATA && f.payload.length) {
-					c.enqueue(f.payload);
-					return;
+			pulling = true;
+			try {
+				while (!ended) {
+					const f = await nextQueued();
+					if (!f || f.type === CMD_EOF) ended = true;
+					else if (f.type === CMD_DATA && f.payload.length) {
+						c.enqueue(f.payload);
+						return;
+					}
 				}
+			} finally {
+				pulling = false;
 			}
 			c.close();
 		},
@@ -251,6 +301,10 @@ async function serve(conn: VsockConnection, commands: ReadonlyMap<string, HostCo
 		isTTY: { stdin: !!(ttys & 1), stdout: !!(ttys & 2), stderr: !!(ttys & 4) },
 		rows: dv.getUint16(4, true), cols: dv.getUint16(6, true),
 		stdin, stdout, stderr, signal: ac.signal,
+		onSignal: (fn) => {
+			listeners.add(fn);
+			return () => void listeners.delete(fn);
+		},
 	};
 
 	const direct = (type: number, data: Uint8Array | string) => {

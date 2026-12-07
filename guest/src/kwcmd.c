@@ -42,6 +42,11 @@
  *                            directory
  *                  2 DATA    bytes from stdin (after STDIN)
  *                  7 EOF     stdin ended (or cannot be read)
+ *                 12 SIGNAL  the process got HUP, INT, QUIT or TERM (its
+ *                            name without "SIG"): the host's command
+ *                            decides (kwrun passes it on to its program),
+ *                            or the host answers EXIT with that signal;
+ *                            stdin is not read again before a new STDIN
  *   host -> guest  9 STDIN   read stdin once: answered by one DATA or by EOF
  *                            (stdin is read only for these, so a command
  *                            leaves alone what it does not ask for: a
@@ -96,6 +101,7 @@
 #define T_STDIN		9
 #define T_ARG		10
 #define T_ENV		11
+#define T_SIGNAL	12
 #define F_CRITICAL	0x01
 
 #define HDR		4
@@ -283,6 +289,17 @@ static void write_all(int fd, const unsigned char *p, size_t len)
 
 static int want_stdin, in_eof, resend_eof;
 
+/* The signals passed on to the host (SIGNAL), each pending until sent. */
+static const int passed[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM };
+static volatile sig_atomic_t pending_sigs;
+
+static void on_signal(int sig)
+{
+	for (unsigned int i = 0; i < sizeof(passed) / sizeof(passed[0]); i++)
+		if (passed[i] == sig)
+			pending_sigs |= 1 << i;
+}
+
 /* As kwtty's (js/core/tty.ts TTY_SIGNALS). */
 static const struct { const char *name; int sig; } signals[] = {
 	{ "HUP", SIGHUP }, { "INT", SIGINT }, { "QUIT", SIGQUIT }, { "ILL", SIGILL },
@@ -404,6 +421,28 @@ static int run(int argc, char **argv)
 	cwdlen = strlen((char *)start + 20);
 	send_frame(T_START, start, 20 + cwdlen);
 
+	/*
+	 * HUP, INT, QUIT and TERM go to the host (SIGNAL), which ends this
+	 * process with EXIT when its command does not take them. Blocked but
+	 * in ppoll(), so none comes between the check and the wait.
+	 */
+	sigset_t block, wait_mask;
+	struct sigaction sa = { .sa_handler = on_signal };
+
+	sigemptyset(&block);
+	for (unsigned int i = 0; i < sizeof(passed) / sizeof(passed[0]); i++) {
+		struct sigaction old;
+
+		/* Ignored when started (a script's background job: INT, QUIT) stays ignored. */
+		if (sigaction(passed[i], NULL, &old) || old.sa_handler == SIG_IGN)
+			continue;
+		sigaction(passed[i], &sa, NULL);
+		sigaddset(&block, passed[i]);
+	}
+	sigprocmask(SIG_BLOCK, &block, &wait_mask);
+	for (unsigned int i = 0; i < sizeof(passed) / sizeof(passed[0]); i++)
+		sigdelset(&wait_mask, passed[i]);
+
 	for (;;) {
 		/* stdin is read once per STDIN, so the host's reading paces it. */
 		struct pollfd p[2];
@@ -413,9 +452,24 @@ static int run(int argc, char **argv)
 			resend_eof = 0;
 			queue(T_EOF, 0);
 		}
+		for (unsigned int i = 0; i < sizeof(passed) / sizeof(passed[0]) && !olen; i++) {
+			if (!(pending_sigs & (1 << i)))
+				continue;
+			pending_sigs &= ~(1 << i);
+			/* What is typed next waits for the host's answer: the shell's if the process ends (a new STDIN otherwise). */
+			want_stdin = 0;
+			for (unsigned int j = 0; j < sizeof(signals) / sizeof(signals[0]); j++) {
+				if (signals[j].sig != passed[i])
+					continue;
+				size_t len = strlen(signals[j].name);
+
+				memcpy(out + HDR, signals[j].name, len);
+				queue(T_SIGNAL, len);
+			}
+		}
 		p[0] = (struct pollfd){ .fd = s, .events = POLLIN | (olen ? POLLOUT : 0) };
 		p[1] = (struct pollfd){ .fd = want_stdin && !in_eof && !olen ? 0 : -1, .events = POLLIN };
-		if (poll(p, 2, -1) < 0) {
+		if (ppoll(p, 2, NULL, &wait_mask) < 0) {
 			if (errno == EINTR)
 				continue;
 			lost();

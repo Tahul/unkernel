@@ -335,8 +335,10 @@ stdout are one), `TERM`, `LANG`, `LC_*`, `KW_*`, `HOME=/kw/home/<user>`
 and a standard `PATH`, in the guest's directory if it is under `/kw`, else
 in the home (made if missing). Its exit status is the program's; a
 program killed by a signal kills kwrun by it. kwrun reads stdin, a
-terminal's typeahead too (`-n`: none, as `ssh -n`). Killing kwrun (Ctrl-C)
-closes the stream: the node hangs the program up. A program costs one
+terminal's typeahead too (`-n`: none, as `ssh -n`). Ctrl-C (SIGINT), and
+kwrun's HUP, QUIT and TERM, go to the program's process group, as ssh
+passes them on; a program that traps INT finishes its way. kwrun killed
+(SIGKILL) closes the stream: the node hangs the program up. A program costs one
 round trip plus its spawn (the request goes with the OPEN). From the
 Mac (2026-12-07), the SDK's EXEC of `true`: power-gpu 14.9 ms at a
 5.2 ms ping, ipseity 52.7 ms at 25.2 ms (the sandbox's spawn is the rest);

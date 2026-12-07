@@ -707,8 +707,9 @@ base shell, Node, 2026-11-22).
   `js/core/commands.ts`; the protocol is at the top of `kwcmd.c` and
   there): through a link `/run/kw/bin/NAME -> /usr/bin/kwbox`, or `kwbox
   cmd run NAME`, it connects to vsock port 1020 and is that command's
-  process. `kwbox cmd sync NAME...` makes the links; the SDK runs it
-  through kwtty.
+  process. It passes HUP, INT, QUIT and TERM on to the host (SIGNAL; the
+  host ends it by the signal unless the command takes it). `kwbox cmd
+  sync NAME...` makes the links; the SDK runs it through kwtty.
 - `kwbox shm memfd SIZE [SEED]` and `kwbox shm export FILE` export a patterned
   memfd or a file and print its id.
 - `kwbox vtest bridge --link vsock:2:1019 --daemon`: the guest

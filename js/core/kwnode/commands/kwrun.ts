@@ -3,15 +3,16 @@
 // The guest's `kwrun` without a head (node/README.md, Remote execution): a
 // program runs natively on a node that offers exec, on an EXEC stream,
 // with the guest process's stdio and its terminal when stdin and stdout
-// are one. kwcmd forwards no signal: when the guest process goes (Ctrl-C
-// without a terminal) the stream closes and the node hangs the program up;
-// with one, ^C reaches the program's pty as a byte. The stream is closed
-// on every path, and stdin is read only while the program runs.
+// are one. The guest process's HUP, INT (Ctrl-C), QUIT and TERM go to the
+// program as EXEC signals, as ssh passes them on; when the guest process
+// goes (SIGKILL) the stream closes and the node hangs the program up. The
+// stream is closed on every path, and stdin is read only while the program
+// runs.
 
 import type { HostCommand, HostCommandContext, HostCommandResult } from "../../commands.ts";
 import type { KwNode } from "../../kwnode.ts";
-import { EXEC_EOF, EXEC_STDIN, execMessage, execOnNode, execRequest, readExec } from "../exec.ts";
-import { execPlace, execResult, onAbort, table, usage } from "./common.ts";
+import { EXEC_EOF, EXEC_SIGNAL, EXEC_STDIN, execMessage, execOnNode, execRequest, readExec } from "../exec.ts";
+import { execPlace, execResult, onAbort, signalNumber, table, usage } from "./common.ts";
 
 const KWRUN_USAGE = `usage: kwrun [-n] [--on NODE] [--] CMD [ARGS...]
        kwrun --list
@@ -78,6 +79,11 @@ export function kwrunCommand(nodes: readonly KwNode[]): HostCommand {
 		}));
 		const unhook = onAbort(c, () => s.close());
 		const w = s.writable.getWriter();
+		// Ctrl-C, kill: to the program (its process group), which decides, as over ssh.
+		const unsignal = c.onSignal?.((name) => {
+			const n = signalNumber(name);
+			if (n) void w.write(execMessage(EXEC_SIGNAL, Uint8Array.of(n))).catch(() => {});
+		});
 		const out = c.stdout.getWriter(), err = c.stderr.getWriter();
 		const stdin = c.stdin.getReader();
 		try {
@@ -90,6 +96,7 @@ export function kwrunCommand(nodes: readonly KwNode[]): HostCommand {
 			return await execResult(await readExec(s.readable, { stdout: (b) => out.write(b), stderr: (b) => err.write(b) }), (line) => err.write(line));
 		} finally {
 			unhook();
+			unsignal?.();
 			// The program ended: stdin is no longer read (what is typed next is the shell's).
 			void stdin.cancel().catch(() => {});
 			stdin.releaseLock();

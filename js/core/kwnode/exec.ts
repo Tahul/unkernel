@@ -10,7 +10,7 @@ import type { KwNode, KwNodeStream } from "../kwnode.ts";
 import { ByteQueue } from "./bytes.ts";
 
 /** Client to node. */
-export const EXEC_STDIN = 1, EXEC_EOF = 2;
+export const EXEC_STDIN = 1, EXEC_EOF = 2, EXEC_SIGNAL = 3;
 /** Node to client. */
 export const EXEC_STDOUT = 1, EXEC_STDERR = 2, EXEC_EXIT = 3, EXEC_ERROR = 4;
 

@@ -2448,6 +2448,10 @@ console.log(stdout.trim());
 				first: async (c) => `first:${new TextDecoder().decode((await c.stdin.getReader().read()).value)}`,
 				die: (c) => ({ signal: c.args[0] }),
 				hang: (c) => new Promise<number>((r) => c.signal.addEventListener("abort", () => { seen.push("aborted"); r(0); })),
+				trapsig: (c) => new Promise<number>((r) => {
+					void c.stdout.getWriter().write("ready\n");
+					c.onSignal!((sig) => { seen.push(`signal ${sig}`); r(sig === "TERM" ? 42 : 1); });
+				}),
 				ask: async (c) => {
 					const w = c.stdout.getWriter();
 					await w.write(`${c.cols}x${c.rows} ${c.isTTY.stdin} name? `);
@@ -2460,11 +2464,11 @@ console.log(stdout.trim());
 
 		test("exec() waits for createKernel's commands: arguments, environment, cwd, stdout and the exit status; a link per command, first on PATH", async () => {
 			const r = await sh("cd /tmp && FOO=bar hello a 'b c'; echo rc=$?; command -v hello; readlink /run/kw/bin/hello; ls /run/kw/bin | tr '\\n' ' '");
-			assert.equal(r.stdout, "hello a,b c\nrc=0\n/run/kw/bin/hello\n/usr/bin/kwbox\nask big boom die first hang hello noawait upper ");
+			assert.equal(r.stdout, "hello a,b c\nrc=0\n/run/kw/bin/hello\n/usr/bin/kwbox\nask big boom die first hang hello noawait trapsig upper ");
 			const call = seen.pop() as Record<string, unknown>;
 			assert.ok((call.pid as number) > 1);
 			assert.deepEqual({ ...call, pid: 0 }, { args: ["a", "b c"], cwd: "/tmp", uid: 0, tty: { stdin: false, stdout: false, stderr: false }, foo: "bar", pid: 0 });
-			assert.deepEqual([...k.vm.commands.keys()], ["hello", "upper", "boom", "noawait", "big", "first", "die", "hang", "ask"]);
+			assert.deepEqual([...k.vm.commands.keys()], ["hello", "upper", "boom", "noawait", "big", "first", "die", "hang", "trapsig", "ask"]);
 		});
 
 		test("stdin to the handler and back, a returned status, a throw (stderr, exit 1), writes not awaited, 4 MiB through a pipe, a reader that leaves early", async () => {
@@ -2486,6 +2490,12 @@ console.log(stdout.trim());
 			assert.equal(r.stdout, "hang\nhang x y \nrc=143\n");
 			for (let i = 0; i < 100 && !seen.includes("aborted"); i++) await new Promise((done) => setTimeout(done, 20));
 			assert.ok(seen.includes("aborted"));
+		});
+
+		test("a handler that takes signals (onSignal): the process keeps running and ends with what the handler returns", async () => {
+			const r = await sh("trapsig > /tmp/trapsig.out & while ! grep -q ready /tmp/trapsig.out 2>/dev/null; do sleep 0.05; done; kill -TERM $!; wait $!; echo rc=$?");
+			assert.equal(r.stdout, "rc=42\n");
+			assert.ok(seen.includes("signal TERM"));
 		});
 
 		test("on a terminal: its size, stdin read only when the handler reads it (typeahead stays), Ctrl-C ends the process", async () => {
@@ -2514,7 +2524,7 @@ console.log(stdout.trim());
 			await k.vm.addCommand("late", () => 8); // replaced: the link is there already
 			assert.equal((await sh("late; echo rc=$?")).stdout, "rc=8\n");
 			await k.vm.removeCommand("late");
-			assert.equal((await sh("late 2>/dev/null; echo rc=$?; ls /run/kw/bin | wc -l")).stdout, "rc=127\n9\n");
+			assert.equal((await sh("late 2>/dev/null; echo rc=$?; ls /run/kw/bin | wc -l")).stdout, "rc=127\n10\n");
 			assert.ok(!k.vm.commands.has("late"));
 			for (const bad of ["", "a/b", ".x", "-x", "kwcmd", "kwbox", "a b"])
 				await assert.rejects(k.vm.addCommand(bad, () => 0), (e: Error) => e instanceof sdk.CommandError && e.code === "EINVAL", bad);
