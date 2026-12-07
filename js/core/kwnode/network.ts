@@ -82,17 +82,20 @@ const DOCKER_PORT = 2375;
 const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$/;
 /** The guest's list of nodes with Docker, `NAME ADDRESS` per line: the docker shim makes a context of each. */
 const DOCKER_NODES = "/run/kw-docker";
+/** Each node's lease (DOCKER_LEASES/NAME: its id): the shim labels attached runs with it, and the node removes them when the lease ends (node/src/docker.zig). */
+const DOCKER_LEASES = "/run/kw-docker-lease";
 
 export interface NamedNode {
 	name: string;
 	address: string;
 	docker: Promise<boolean>;
+	service: ServiceNode;
 }
 
 /** Serves `node`'s services at `address` in the guest's network: port 2375 its "docker", any other its "port:PORT". */
 export function serveNode(node: ServiceNode, guest: NodeGuest, address: string): NamedNode | undefined {
 	if (!guest.serveNet(0, (ev, port) => serviceConnection(node, port === DOCKER_PORT ? "docker" : `port:${port}`, ev), address)) return undefined;
-	return { name: node.name, address, docker: hasService(node, "docker") };
+	return { name: node.name, address, docker: hasService(node, "docker"), service: node };
 }
 
 // --- The kw network: the nodes' containers by address -----------------------------
@@ -125,6 +128,10 @@ export async function nameNodes(guest: NodeGuest, nodes: NamedNode[], log: (msg:
 	} catch (e) {
 		log(`[host] kwnode addresses: ${(e as Error).message}`);
 		return;
+	}
+	for (const n of ok.filter((x) => x.hasDocker)) {
+		n.service.onLease((id) => void guest.exec("sh", ["-c", `mkdir -p ${DOCKER_LEASES} && echo ${id} > ${DOCKER_LEASES}/${n.name}`], { user: "root" })
+			.catch((e: Error) => log(`[host] kwnode ${n.name}: its lease for docker: ${e.message}`)));
 	}
 	for (const n of ok) {
 		log(n.hasDocker ? `[host] docker: kwnode ${n.name}'s at ${n.name} (${n.address}:${DOCKER_PORT}; docker context use ${n.name}), its ports at ${n.name}:PORT`

@@ -37,6 +37,8 @@ export class ServiceNode {
 	#closed = false;
 	/** The loss was logged (until the node is back). */
 	#lost = false;
+	/** onLease() callbacks. */
+	#leaseFns: ((id: number) => void)[] = [];
 
 	constructor(node: KwNode, url: string, log: (msg: string) => void) {
 		this.#node = node;
@@ -46,6 +48,13 @@ export class ServiceNode {
 
 	get name(): string {
 		return this.#node.offer.name;
+	}
+
+	/** Calls `fn` with the id of the lease its streams run under: now, and again after each reconnection. */
+	onLease(fn: (id: number) => void): void {
+		this.#leaseFns.push(fn);
+		const id = this.#node.lease_?.id;
+		if (id !== undefined) fn(id);
 	}
 
 	/** A SERVICE stream `name` on a live connection (a new one if the node was lost). */
@@ -91,6 +100,7 @@ export class ServiceNode {
 			this.#waitMs = RECONNECT_MS[0]!;
 			this.#lost = false;
 			this.#log(`[host] kwnode ${this.name}: its services are back`);
+			for (const fn of this.#leaseFns) fn(n.lease_!.id);
 			return n;
 		} catch (e) {
 			this.#retryAt = Date.now() + this.#waitMs;

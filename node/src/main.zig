@@ -19,6 +19,7 @@ const lease = @import("lease.zig");
 const machine = @import("machine.zig");
 const sandbox = @import("sandbox.zig");
 const zygote = @import("zygote.zig");
+const docker = @import("docker.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
 const log = @import("log.zig").log;
@@ -101,6 +102,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     const node = try arena.create(session.Node);
     node.* = .{ .io = io, .gpa = gpa, .cfg = cfg, .table = .{ .io = io, .cores = cfg.cores, .ram = cfg.ram }, .started = started };
+    // Attached containers of guests of an earlier run: no lease of theirs is live.
+    docker.reap(cfg.services, null);
     if (init.environ_map.get("KWNODE_NET")) |s| {
         node.net = transport.NetSim.parse(s);
         if (node.net.active()) log("simulating KWNODE_NET={s}", .{s});
@@ -141,6 +144,7 @@ test {
     _ = @import("proc.zig");
     _ = @import("relay.zig");
     _ = zygote;
+    _ = docker;
     _ = @import("runner.zig");
     _ = @import("stats.zig");
 }

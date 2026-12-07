@@ -531,6 +531,14 @@ docker run -d -p 127.0.0.1:18080:80 nginx && curl power-gpu:18080
 docker context use ipseity              # or docker --context ipseity …, DOCKER_HOST
 ```
 
+- **Lifetime**: a container run attached (`docker run` without `-d`)
+  ends with the guest: the shim labels it `kw.lease=ID` with the guest's
+  lease on that node (`/run/kw-docker-lease/NAME`, kept current by the
+  host), and the node removes it when that lease ends (the tab closed,
+  the guest killed), as its client is gone (`src/docker.zig`; at start,
+  the node removes those of a run before). Docker alone keeps a
+  container whose client was killed. A container run with `-d` stays, as
+  a service does.
 - **Ports**: a published port is reached at `NODE:PORT` in the guest
   (kwnode connects to it on the node's loopback). Publish on
   `127.0.0.1:` as above: a plain `-p 18080:80` also opens the port on the

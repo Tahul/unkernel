@@ -31,7 +31,9 @@
 #   command for another daemon than the local one (-H, --context,
 #   DOCKER_HOST, DOCKER_CONTEXT or the current context, other than
 #   default or a unix socket) needs only the CLI: docker-cli is installed
-#   if missing, and nothing here starts.
+#   if missing, and nothing here starts. A `docker run` there without -d
+#   is labelled kw.lease=ID (/run/kw-docker-lease/NAME): the node removes
+#   it when this guest's lease ends (node/src/docker.zig).
 # Exit 127 when Docker is missing and cannot be installed (no network, no
 # root), 1 when dockerd does not start (the end of /var/log/docker.log).
 
@@ -104,6 +106,24 @@ if { [ -n "$host" ] && [ "${host#unix://}" = "$host" ]; } || { [ -z "$host" ] &&
 		[ $ok = 0 ] || rc=127 die "installing docker-cli failed"
 	fi
 	[ -z "$auto" ] || export DOCKER_CONTEXT=$ctx
+	# An attached run on a kwnode ends with this guest's lease there: labelled
+	# with it, the node removes it when the lease ends (node/src/docker.zig).
+	# A -d anywhere (the container's own arguments too) leaves it unlabelled.
+	if [ -n "$ctx" ] && [ -r "/run/kw-docker-lease/$ctx" ]; then
+		at=$i
+		[ "${args[at]-}" = container ] && at=$((at + 1))
+		if [ "${args[at]-}" = run ]; then
+			detach=
+			for a in "${args[@]:at+1}"; do
+				case $a in
+				--detach|--detach=true) detach=1 ;;
+				--*) ;;
+				-*d*) detach=1 ;; # -d, -itd, ...
+				esac
+			done
+			[ -n "$detach" ] || set -- "${args[@]:0:at+1}" --label "kw.lease=$(cat "/run/kw-docker-lease/$ctx")" "${args[@]:at+1}"
+		fi
+	fi
 	exec "$real" "$@"
 fi
 

@@ -24,6 +24,7 @@ const builtin = @import("builtin");
 const config = @import("config.zig");
 const proto = @import("proto.zig");
 const transport = @import("transport.zig");
+const docker = @import("docker.zig");
 const exec = @import("exec.zig");
 const lease = @import("lease.zig");
 const stats = @import("stats.zig");
@@ -159,8 +160,10 @@ pub fn serve(node: *Node, stream: std.Io.net.Stream) void {
 }
 
 fn teardown(s: *Session) void {
-    if (s.node.table.leave(&s.m)) |left| if (left.ended)
+    if (s.node.table.leave(&s.m)) |left| if (left.ended) {
         log("lease {d} ended{s} ({d} cores, {d} MiB free)", .{ left.id, if (left.others != 0) ", its other connections closed" else "", left.free.cores, left.free.ram >> 20 });
+        docker.reap(s.node.cfg.services, left.id);
+    };
     s.conn.shutdown();
     s.streams_mutex.lockUncancelable(s.io);
     var it = s.streams.valueIterator();
