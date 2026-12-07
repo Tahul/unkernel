@@ -121,7 +121,9 @@ await new Promise((r) => ws.addEventListener("open", r, { once: true }));
 let adapter, device;
 try {
 	if (!navigator.gpu) throw new Error("no navigator.gpu");
-	adapter = await navigator.gpu.requestAdapter();
+	// The discrete GPU: on a machine with two (power-gpu: an RTX 4090 and the CPU's Intel one), Chrome
+	// 159 gives no adapter without a preference (2026-12-07).
+	adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" }) ?? await navigator.gpu.requestAdapter();
 	if (!adapter) throw new Error("no WebGPU adapter");
 	const requiredLimits = {};
 	for (const k in adapter.limits) if (typeof adapter.limits[k] === "number") requiredLimits[k] = adapter.limits[k];
