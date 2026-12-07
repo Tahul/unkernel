@@ -26,12 +26,20 @@ import { CommandTable, parseCommands, type CommandsOption, type HostCommand } fr
 import { MountTable, parseMounts, snapshotMountMismatch, type FsSource, type Mount, type MountOptions, type MountsOption } from "./mounts.ts";
 import { prepareGl, startGl, type GlHost, type GlModuleSource, type GlOption } from "./gl.ts";
 import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from "./vk.ts";
-import { leaseOf, leaseRemoteCores, NodeSwapDisk, startNodes, type NodeSpec, type RemoteCores, type RemoteLease } from "./kwnode-host.ts";
+import type { VkExternalRef } from "./vk-host.ts";
+import type { AppOpener } from "./kwnode/app.ts";
+import { leaseOf, leaseRemoteCores, type RemoteCores, type RemoteLease } from "./kwnode/cores.ts";
+import type { RemoteCpuReport } from "./kwnode/cpu.ts";
+import { connectHead } from "./kwnode/head.ts";
+import { attachNodes, type NodeSpec } from "./kwnode/nodes.ts";
+import type { KwNodeReport } from "./kwnode/report.ts";
+import { NodeSwapDisk } from "./kwnode/swap.ts";
+import type { KwNodeTraffic } from "./kwnode.ts";
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, kernelFetchOf, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type FetchInit, type KernelSource } from "./load.ts";
-import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
+import { NetStack, type NetBackend, type NetService, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
 import { openDisks, type DistroInfo, type DistroSource } from "./distro.ts";
@@ -383,11 +391,18 @@ export interface CreateKernelOptions {
 	 * Each node that offers cores also gives the guest that many more CPUs
 	 * ({ url, cores } or nodeCores), numbered after the `cpus` local ones and
 	 * the earlier nodes': each runs the kernel here and its user code on the
-	 * node (kwnode-cpu.ts). They boot isolated (isolcpus=): taskset or numactl
+	 * node (kwnode/cpu.ts). They boot isolated (isolcpus=): taskset or numactl
 	 * puts work there. A node may serve several guests at once: each leases
 	 * part of what it offers.
 	 */
 	nodes?: NodeSpec[];
+	/**
+	 * A kwhead (node/head/README.md), `ws://` or `wss://` with `#token=`: the
+	 * nodes it keeps that are up join `nodes` (leased directly), and the
+	 * guest's `kwrun` goes through it, so programs outlive the guest
+	 * (`kwrun --detach`, `--ps`, `--attach ID`). Unreachable: a log line.
+	 */
+	head?: string;
 	/** Remote CPUs from each node whose entry gives no `cores`: at most this many (default: all it offers, up to MAX_CPUS in total); 0: none. */
 	nodeCores?: number;
 	/**
@@ -399,6 +414,14 @@ export interface CreateKernelOptions {
 	nodeSwap?: boolean;
 	/** @internal Worker mode, in the worker: the owner's leases of remote CPUs (and swap), one per node. */
 	remoteLeases?: RemoteLease[];
+	/** At the exit, read the nodes' counters before their leases end, for nodeStats(). Default false. */
+	nodeStats?: boolean;
+	/**
+	 * Shows the native GPU apps the guest's `kwapp` runs on a node that offers
+	 * exec with its GPU (kwnode/app.ts AppOpener; node/README.md, Native GPU apps):
+	 * called on this thread, in worker mode too. Without it `kwapp` fails.
+	 */
+	onApp?: AppOpener;
 	/**
 	 * Guest VA-API (va.ts, va/PROTOCOL.md): the guest's libva driver
 	 * (kw_drv_video.so, which libva loads for the virtio-gpu device as
@@ -544,6 +567,8 @@ export interface InstanceStats extends KernelStats {
 	usb?: UsbStats;
 	/** virtio-gpu (gpu option): commands, transfers, flushes. */
 	gpu?: VirtioGpuStats;
+	/** With a kwnode's remote CPUs or swap: each remote CPU's counters and traffic, and each swap disk's traffic. */
+	kwnode?: { cpus: RemoteCpuReport[]; swap: { lease: number; traffic: KwNodeTraffic }[] };
 }
 
 /** What the entry points supply. */
@@ -745,6 +770,14 @@ export interface KernelHandle {
 	readonly gl: GlHost | undefined;
 	/** With the vk option, where it could start: the Vulkan renderer's host side (status, stats); on this thread in both modes. */
 	readonly vk: VkHost | undefined;
+	/** Guest Vulkan's frames from a kwnode's renderer (kwnode/frames.ts RemoteFrames: createKernel's `nodes`, where there is no local renderer), for a page compositor's resolveExternal. */
+	readonly nodeFrames?: { externalImage(ref: VkExternalRef): ImageBitmap | null };
+	/**
+	 * With createKernel's `nodes`: what crossed to each node, from both ends
+	 * (kwnode/report.ts KwNodeReport). After the exit, with the nodeStats
+	 * option, as the leases ended; without it the nodes' counters are gone.
+	 */
+	readonly nodeStats?: () => Promise<KwNodeReport>;
 	/** With the va option, where it could start: the VA-API decoder's host side (status, stats); on this thread in both modes. */
 	readonly va: VaHost | undefined;
 	/** With `net.tailscale`: the guest's Tailscale node (status(), resolve(), logout()); on this thread in both modes, closed at exit. */
@@ -816,6 +849,8 @@ export class KernelInstance implements KernelHandle {
 	#usb: UsbHost | undefined;
 	/** @internal Worker mode, in the worker: the bridge to the owner's UsbRemote. */
 	usbWorker: UsbWorkerSide | undefined;
+	/** @internal The kwnodes' swap disks (also owned: closed at exit). */
+	nodeSwap: NodeSwapDisk[] = [];
 	#mounts = new MountTable(undefined, () => {});
 	#commands = new CommandTable(undefined, () => {});
 	#gl: GlHost | undefined;
@@ -985,6 +1020,13 @@ export class KernelInstance implements KernelHandle {
 
 	get mounts(): ReadonlyMap<string, Mount> {
 		return this.#mounts.mounts;
+	}
+
+	/** @internal Serves TCP `port` of `address` (default 10.0.2.4) in the guest's network (NetStack.serve()); false without a NetStack. */
+	serveNet(port: number, service: NetService | null, address?: string): boolean {
+		if (!(this.net instanceof NetStack)) return false;
+		this.net.serve(port, service, address);
+		return true;
 	}
 
 	/** Add a host command (commands.ts; see KernelHandle.addCommand()). */
@@ -1163,6 +1205,8 @@ export class KernelInstance implements KernelHandle {
 			bluetooth: this.#bluetooth?.stats,
 			usb: this.#usb?.stats,
 			gpu: k.gpu ? { ...k.gpu.stats } : undefined,
+			kwnode: k.remoteStats.length || this.nodeSwap.length
+				? { cpus: k.remoteCpuReports(), swap: this.nodeSwap.map((d) => ({ lease: d.lease, traffic: d.traffic() })) } : undefined,
 		};
 	}
 
@@ -1274,6 +1318,9 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		const why = snapshotCpuMismatch(restoring, Math.max(1, Math.floor(opts.cpus ?? 1)));
 		if (why) throw new BootError("boot", `snapshot: ${why}`);
 	}
+	// createKernel's `head`: its nodes, and kwrun through it (kwnode/head.ts).
+	const head = opts.head ? await connectHead(opts.head, opts.log ?? ((m: string) => console.error(m))) : undefined;
+	if (head) opts = { ...opts, nodes: [...(opts.nodes ?? []), ...head.nodes] };
 	const { signal, onProgress } = opts;
 	const progress = (p: BootProgress) => { try { onProgress?.(p); } catch {} };
 	const vopt = opts.vsock ?? true;
@@ -1304,7 +1351,10 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		const wremote = opts.nodes?.length && !opts.restore
 			? await leaseRemoteCores(opts.nodes, Math.max(1, Math.floor(opts.cpus ?? 1)), opts.nodeCores, wlog) : [];
 		const wleases = wremote.map(leaseOf);
-		const vm = await createKernelInWorker(platform, wleases.length ? { ...opts, remoteLeases: wleases } : opts, progress, glPrep?.gpu, mounts, cameraStore);
+		const vm = await createKernelInWorker(platform, wleases.length ? { ...opts, remoteLeases: wleases } : opts, progress, glPrep?.gpu, mounts, cameraStore).catch((e) => {
+			for (const r of wremote) r.node.close();
+			throw e;
+		});
 		if (opts.distro !== undefined && vm.vsock) watchDefaultUser(vm.vsock, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.serial) attachSerialBackends(vm.serial, typeof opts.serial === "object" ? opts.serial.attach : undefined, opts.log ?? ((m: string) => console.error(m)));
 		if (vm.bluetooth && typeof opts.bluetooth === "object" && opts.bluetooth.attach) attachBluetoothController(vm.bluetooth, opts.bluetooth.attach, opts.log ?? ((m: string) => console.error(m)));
@@ -1313,13 +1363,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		vm.startCommands(commands);
 		vm.attachGl(startGl(glPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVk(startVk(vkPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
-		if (opts.nodes?.length) {
-			const nodes = startNodes(opts.nodes, vm.vsock, { vk: !!vkPrep, gl: !!glPrep }, wlog, wremote, (name, h) => vm.addCommand(name, h));
-			void vm.exited.then(() => {
-				nodes.close();
-				for (const r of wremote) r.node.close();
-			});
-		}
+		if (opts.nodes?.length || head) attachNodes(vm, opts.nodes ?? [], vm.vsock, { vk: !!vkPrep, gl: !!glPrep }, wlog, wremote, !!opts.nodeStats, head, opts.onApp);
 		// The worker attached the swap disks last (after the distro image and the disks), in the leases' order.
 		if (opts.nodeSwap !== false && vm.vsock) {
 			let index = (opts.distro !== undefined ? 1 : 0) + (opts.disks?.length ?? 0);
@@ -1376,13 +1420,11 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	// Each node's memory as swap: the last disks, in the leases' order (the owner turns them on in worker mode).
 	const swapDisks: { disk: NodeSwapDisk; bytes: number }[] = [];
 	if (opts.nodeSwap !== false) {
-		for (const [i, l] of leases.entries()) {
-			if (!l.swapBytes || disks.length + swapDisks.length >= MAX_DEVS) continue;
-			try {
-				swapDisks.push({ disk: remotes[i] ? new NodeSwapDisk(remotes[i]!.node, l.swapBytes) : await NodeSwapDisk.join(l), bytes: l.swapBytes });
-			} catch (e) {
-				log(`[host] kwnode: no swap disk: ${(e as Error).message}`);
-			}
+		// Each on a connection of its own: swap I/O does not wait behind the GPU streams' frames.
+		const withSwap = leases.filter((l) => l.swapBytes).slice(0, Math.max(0, MAX_DEVS - disks.length));
+		for (const [i, r] of (await Promise.allSettled(withSwap.map((l) => NodeSwapDisk.join(l)))).entries()) {
+			if (r.status === "fulfilled") swapDisks.push({ disk: r.value, bytes: withSwap[i]!.swapBytes });
+			else log(`[host] kwnode: no swap disk: ${(r.reason as Error).message}`);
 		}
 	}
 	const kdisks = [...disks, ...swapDisks.map((s) => s.disk)];
@@ -1395,6 +1437,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			: isBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
 	} catch (e) {
 		void tailscale?.close();
+		closeNodes(remotes, swapDisks);
 		throw e;
 	}
 
@@ -1480,8 +1523,13 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		instance = new KernelInstance(kernel, module, cmdline, net, compileMs);
 	} catch (e) {
 		void tailscale?.close();
+		closeNodes(remotes, swapDisks);
 		throw e;
 	}
+	// A boot that fails from here stops the instance: its leases end (attachNodes() takes them over once it boots).
+	let nodesAttached = false;
+	void instance.exited.then(() => nodesAttached || closeNodes(remotes, []));
+	instance.nodeSwap = swapDisks.map((s) => s.disk);
 	instance.attachTailscale(tailscale);
 	if (vsock) instance.attachVsock(vsock);
 	if (vsock && distro) watchDefaultUser(vsock, log);
@@ -1497,7 +1545,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	}
 	instance.skippedDisks = skipped;
 	instance.distro = distro?.disk.info;
-	instance.own(owned);
+	instance.own([...owned, ...instance.nodeSwap]);
 	if (opts.consoleSize) kernel.setConsoleSize(opts.consoleSize.cols, opts.consoleSize.rows);
 	if (raw?.keep) kernel.vsock.keep = new Set(raw.keep);
 	let rest = mounts;
@@ -1543,12 +1591,9 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	instance.attachGl(startGl(glPrep, vsock, log));
 	instance.attachVk(startVk(vkPrep, vsock, log));
 	if (vsock) for (const [i, s] of swapDisks.entries()) swapOn(instance, disks.length + i, s.bytes, log);
-	if (opts.nodes?.length) {
-		const nodes = startNodes(opts.nodes, vsock, { vk: !!vkPrep, gl: !!glPrep }, log, remotes, (name, h) => instance.addCommand(name, h));
-		void instance.exited.then(() => {
-			nodes.close();
-			for (const r of remotes) r.node.close();
-		});
+	if (opts.nodes?.length || head) {
+		nodesAttached = true;
+		attachNodes(instance, opts.nodes ?? [], vsock, { vk: !!vkPrep, gl: !!glPrep }, log, remotes, !!opts.nodeStats, head, opts.onApp);
 	}
 	instance.attachVa(startVa(vaPrep, vsock, log, glPrep?.gpu, cameraStore));
 	// The closures made here (progress, write, ...) live as long as the kernel and keep this scope, `opts`
@@ -1557,10 +1602,15 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	return instance;
 }
 
+function closeNodes(remotes: readonly RemoteCores[], swap: readonly { disk: NodeSwapDisk }[]): void {
+	for (const r of remotes) r.node.close();
+	for (const s of swap) s.disk.close();
+}
+
 /** A kwnode's swap disk (the guest's disk number `index`): mkswap and swapon through kwtty once the guest answers. */
 function swapOn(vm: { exec: KernelInstance["exec"] }, index: number, bytes: number, log: (msg: string) => void): void {
 	const dev = `/dev/wd${String.fromCharCode(97 + index)}`;
-	void vm.exec("sh", ["-c", `[ -e /proc/swaps ] || { echo "the kernel has no CONFIG_SWAP"; exit 3; }; mkswap ${dev} >/dev/null && swapon ${dev} && echo 6 > /proc/sys/vm/page-cluster`], { user: "root" })
+	void vm.exec("sh", ["-c", `[ -e /proc/swaps ] || { echo "the kernel has no CONFIG_SWAP"; exit 3; }; mkswap ${dev} >/dev/null && swapon ${dev} && echo 6 > /proc/sys/vm/page-cluster && { echo false > /sys/kernel/mm/swap/vma_ra_enabled; :; }`], { user: "root" })
 		.then((r) => log(r.exitCode === 0 ? `[host] kwnode: ${Math.round(bytes / 2 ** 20)} MiB of swap on ${dev}` : `[host] kwnode: no swap on ${dev}: ${String(r.stdout).trim() || String(r.stderr).trim() || `exit ${r.exitCode}`}`))
 		.catch((e) => log(`[host] kwnode: no swap on ${dev}: ${(e as Error).message}`));
 }

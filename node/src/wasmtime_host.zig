@@ -8,10 +8,13 @@
 //!   kwemu-wasmtime [--stats] [--no-jit] kwemu-harness-jit.wasm guest.elf [args...]
 //!
 //! KWEMU_JIT_SIMD=0, KWEMU_JIT_TAIL=0 turn those caps off; KWEMU_JIT_FMA=1
-//! claims fused relaxed multiply-adds (not probed here).
+//! claims fused relaxed multiply-adds (not probed here). KWEMU_WASMTIME_OPT=0
+//! compiles without Cranelift's optimizations, KWEMU_WASMTIME_WINCH=1 with
+//! Winch, KWEMU_JIT_CHAIN=1 turns chaining on.
 
 const std = @import("std");
 const c = @import("wasmtime");
+const common = @import("wasmtime_common.zig");
 
 var io: std.Io = undefined;
 var engine: *c.wasm_engine_t = undefined;
@@ -21,35 +24,15 @@ var table: c.wasmtime_table_t = undefined;
 var caps: u32 = 0;
 var saved: std.AutoHashMapUnmanaged(u32, c.wasmtime_val_t) = .empty;
 var gpa: std.mem.Allocator = undefined;
-var stats = struct { compiles: u64 = 0, failures: u64 = 0, bytes: u64 = 0, ns: u64 = 0 }{};
+var stats = struct { compiles: u64 = 0, failures: u64 = 0, bytes: u64 = 0, ns: u64 = 0, new_ns: u64 = 0 }{};
 
 fn out(fd: i32, s: []const u8) void {
     const f = if (fd == 2) std.Io.File.stderr() else std.Io.File.stdout();
     f.writeStreamingAll(io, s) catch {};
 }
 
-fn check(err: ?*c.wasmtime_error_t, what: []const u8) !void {
-    const e = err orelse return;
-    var msg: c.wasm_byte_vec_t = undefined;
-    c.wasmtime_error_message(e, &msg);
-    out(2, what);
-    out(2, ": ");
-    out(2, msg.data[0..msg.size]);
-    out(2, "\n");
-    c.wasm_byte_vec_delete(&msg);
-    c.wasmtime_error_delete(e);
-    return error.Wasmtime;
-}
-
-fn functype(params: []const c.wasm_valkind_t, results: []const c.wasm_valkind_t) *c.wasm_functype_t {
-    var p: c.wasm_valtype_vec_t = undefined;
-    var r: c.wasm_valtype_vec_t = undefined;
-    c.wasm_valtype_vec_new_uninitialized(&p, params.len);
-    for (params, 0..) |k, i| p.data[i] = c.wasm_valtype_new(k);
-    c.wasm_valtype_vec_new_uninitialized(&r, results.len);
-    for (results, 0..) |k, i| r.data[i] = c.wasm_valtype_new(k);
-    return c.wasm_functype_new(&p, &r).?;
-}
+const check = common.check;
+const functype = common.functype;
 
 fn ctxOf(caller: ?*c.wasmtime_caller_t) *c.wasmtime_context_t {
     return c.wasmtime_caller_context(caller).?;
@@ -92,7 +75,9 @@ fn compile(ctx: *c.wasmtime_context_t, ptr: usize, len: usize, slot: u32) !void 
     const bytes = memData(ctx)[ptr..][0..len];
     stats.bytes += len;
     var module: ?*c.wasmtime_module_t = null;
+    const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
     try check(c.wasmtime_module_new(engine, bytes.ptr, len, &module), "jit module");
+    stats.new_ns += @intCast(std.Io.Clock.awake.now(io).toNanoseconds() - t0);
     defer c.wasmtime_module_delete(module);
     var inst: c.wasmtime_instance_t = undefined;
     var trap: ?*c.wasm_trap_t = null;
@@ -142,18 +127,25 @@ pub fn main(init: std.process.Init) !u8 {
     const simd = !std.mem.eql(u8, env.get("KWEMU_JIT_SIMD") orelse "", "0");
     const tail = !std.mem.eql(u8, env.get("KWEMU_JIT_TAIL") orelse "", "0");
     const fma = std.mem.eql(u8, env.get("KWEMU_JIT_FMA") orelse "", "1");
-    caps = (if (jit) @as(u32, 1) else 0) | 16 | (if (simd) @as(u32, 32) else 0) | (if (simd and fma) @as(u32, 64) else 0) | (if (tail) @as(u32, 128) else 0);
+    const chain = std.mem.eql(u8, env.get("KWEMU_JIT_CHAIN") orelse "", "1");
+    caps = (if (jit) @as(u32, 1) else 0) | 16 | (if (simd) @as(u32, 32) else 0) | (if (simd and fma) @as(u32, 64) else 0) | (if (tail) @as(u32, 128) else 0) | (if (chain and tail) @as(u32, 512) else 0);
 
     const wasm = try std.Io.Dir.cwd().readFileAlloc(io, args[i], gpa, .limited(64 << 20));
     const elf = try std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], gpa, .limited(64 << 20));
 
-    const config = c.wasm_config_new().?;
-    c.wasmtime_config_wasm_memory64_set(config, true);
-    c.wasmtime_config_wasm_tail_call_set(config, true);
-    c.wasmtime_config_wasm_simd_set(config, true);
-    c.wasmtime_config_wasm_relaxed_simd_set(config, true);
-    c.wasmtime_config_wasm_bulk_memory_set(config, true);
-    c.wasmtime_config_cranelift_opt_level_set(config, c.WASMTIME_OPT_LEVEL_SPEED);
+    const config = common.config(!std.mem.eql(u8, env.get("KWEMU_WASMTIME_OPT") orelse "", "0")).?;
+    if (std.mem.eql(u8, env.get("KWEMU_WASMTIME_WINCH") orelse "", "1")) c.wasmtime_config_strategy_set(config, c.WASMTIME_STRATEGY_WINCH);
+    if (std.mem.eql(u8, env.get("KWEMU_WASMTIME_PARALLEL") orelse "", "0")) c.wasmtime_config_parallel_compilation_set(config, false);
+    // KWEMU_WASMTIME_FLAGS=name=value,...: Cranelift settings (cranelift_flag_set).
+    if (env.get("KWEMU_WASMTIME_FLAGS")) |flags| {
+        var it = std.mem.splitScalar(u8, flags, ',');
+        while (it.next()) |kv| {
+            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+            const k = try gpa.dupeZ(u8, kv[0..eq]);
+            const v = try gpa.dupeZ(u8, kv[eq + 1 ..]);
+            c.wasmtime_config_cranelift_flag_set(config, k.ptr, v.ptr);
+        }
+    }
     engine = c.wasm_engine_new_with_config(config).?;
     const store = c.wasmtime_store_new(engine, null, null).?;
     const ctx = c.wasmtime_store_context(store).?;
@@ -220,7 +212,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (show_stats) {
         var b: [256]u8 = undefined;
-        out(2, std.fmt.bufPrint(&b, "[wasmtime] compiles={d} failures={d} bytes={d} compile_ms={d}\n", .{ stats.compiles, stats.failures, stats.bytes, stats.ns / std.time.ns_per_ms }) catch "");
+        out(2, std.fmt.bufPrint(&b, "[wasmtime] compiles={d} failures={d} bytes={d} compile_ms={d} module_new_ms={d}\n", .{ stats.compiles, stats.failures, stats.bytes, stats.ns / std.time.ns_per_ms, stats.new_ns / std.time.ns_per_ms }) catch "");
     }
     return @intCast(@as(u32, @bitCast(r3.of.i32)) & 0xff);
 }

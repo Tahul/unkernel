@@ -15,6 +15,8 @@
 
 import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
 import type { TailscaleClient } from "./tailscale/client.ts";
+import { SERVICES_ADDRESS, type NetService } from "./net.ts";
+import { NetServiceOwner } from "./net-services.ts";
 import { distroSpecOf, readOnlySpec, type DistroInfo } from "./distro.ts";
 import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./display.ts";
 import type { Evdev, InputState } from "./input.ts";
@@ -169,6 +171,8 @@ export interface WorkerKernelOptions {
 	cameraChunks?: SharedArrayBuffer;
 	/** The vsock protocol runs here (VsockHost); the worker's kernel only passes packets. */
 	vsock?: boolean | VsockOption;
+	/** The worker has a NetStack (a net spec): serveNet() serves on it. */
+	net?: boolean;
 	/** kwshm: the API (ShmClient) runs here, the calls run in the worker. */
 	shm?: boolean;
 	/** kwserial: the ports (SerialHost and its backends) run here, the kernel's end in the worker. */
@@ -261,6 +265,9 @@ export class WorkerKernel implements KernelHandle {
 	#va: VaHost | undefined;
 	#tailscale: TailscaleClient | undefined;
 	#tunnelOut: Uint8Array[] = [];
+	#hasNet: boolean;
+	/** The TCP services at 10.0.2.4 (and other addresses) served here for the worker's NetStack (serveNet()). */
+	#netServices = new NetServiceOwner((m, transfer) => { if (!this.#result) this.#endpoint.post(m, transfer); });
 	#gpu: GpuRenderer | undefined;
 	#shm: ShmClient | undefined;
 	#serial: SerialHost | undefined;
@@ -301,6 +308,7 @@ export class WorkerKernel implements KernelHandle {
 		this.#onProgress = opts.onProgress;
 		this.#log = opts.log;
 		this.#displayOpt = opts.display;
+		this.#hasNet = !!opts.net;
 		this.#displaySize = JSON.stringify(displayNow(opts.display, opts.log));
 		this.#onDisplay = opts.onDisplay;
 		this.#onInput = opts.onInput;
@@ -525,6 +533,10 @@ export class WorkerKernel implements KernelHandle {
 		case "tunnel-reset":
 			this.#tailscale?.guestReset();
 			break;
+		case "net-open":
+		case "net-op":
+			this.#netServices.receive(m);
+			break;
 		case "serial":
 			if (this.#serial) for (const op of m.ops) this.#serial.receive(op);
 			break;
@@ -697,6 +709,7 @@ export class WorkerKernel implements KernelHandle {
 		this.#vk?.shutdown();
 		this.#va?.shutdown();
 		void this.#tailscale?.close();
+		this.#netServices.close();
 		this.#commands.shutdown();
 		this.#mounts.shutdown();
 		this.#vsock?.shutdown();
@@ -929,6 +942,13 @@ export class WorkerKernel implements KernelHandle {
 		const { keep, rest } = await this.#mounts.restore(snap.devices?.vsock?.mounts, list);
 		this.#mountsLeft = rest;
 		return [...keep];
+	}
+
+	/** @internal As KernelInstance.serveNet(): `service` runs on this thread, the worker's NetStack relays its connections. */
+	serveNet(port: number, service: NetService | null, address = SERVICES_ADDRESS): boolean {
+		if (!this.#hasNet) return false;
+		this.#netServices.serve(port, service, address);
+		return true;
 	}
 
 	/** Host commands, as inline (commands.ts): the handlers run on this thread. */
@@ -1264,7 +1284,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 	const endpoint = platform.spawnWorker!();
 	const vm = new WorkerKernel(endpoint, {
 		onOutput: opts.onOutput, onProgress: progress, log, onDiskError: opts.onDiskError,
-		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
+		display: opts.display ?? (opts.gpu ? true : undefined), onDisplay: opts.onDisplay, onInput: opts.onInput, sound: opts.sound, soundRing, soundIn: opts.soundIn, soundInRing, camera: opts.camera, cameraFrames, cameraStore, cameraChunks, vsock: opts.vsock ?? true, net: !!opts.net, shm: opts.shm, serial: opts.serial, bluetooth: opts.bluetooth, usb: opts.usb, shared,
 		console: consoleRing, gpu,
 	});
 	// A snapshot's host file systems are served here again before the worker resumes the kernel.

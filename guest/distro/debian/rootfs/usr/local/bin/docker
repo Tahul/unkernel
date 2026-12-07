@@ -23,6 +23,15 @@
 # - Network: Docker chooses its default network. If the daemon has disabled
 #   its default bridge (as in the old daemon.json), run, create and build
 #   keep using --network host unless the arguments name a network.
+# - kwnodes (node/README.md, Docker): the host lists in /run/kw-docker the
+#   nodes whose Docker the guest reaches (NAME ADDRESS per line). Each is a
+#   context NAME at tcp://ADDRESS:2375 (its meta.json rewritten when
+#   stale); while the user has chosen none, the first one is the command's
+#   (DOCKER_CONTEXT, nothing saved: a node gone leaves no context behind). A
+#   command for another daemon than the local one (-H, --context,
+#   DOCKER_HOST, DOCKER_CONTEXT or the current context, other than
+#   default or a unix socket) needs only the CLI: docker-cli is installed
+#   if missing, and nothing here starts.
 # Exit 127 when Docker is missing and cannot be installed (no network, no
 # root), 1 when dockerd does not start (the end of /var/log/docker.log).
 
@@ -43,6 +52,60 @@ need_root() {
 }
 # (/run/docker.pid is root's only)
 running() { pgrep -x dockerd >/dev/null; }
+has_network() { awk '$2 == "00000000" { f = 1 } END { exit !f }' /proc/net/route 2>/dev/null; }
+
+# --- kwnodes: a remote daemon needs only the CLI ------------------------------------
+cfg=${DOCKER_CONFIG:-$HOME/.docker} host= ctx=
+args=("$@")
+i=0
+while [ $i -lt ${#args[@]} ]; do
+	case ${args[i]} in
+	-H|--host) host=${args[i+1]-} i=$((i + 2)) ;;
+	--host=*) host=${args[i]#*=} i=$((i + 1)) ;;
+	-c|--context) ctx=${args[i+1]-} i=$((i + 2)) ;;
+	--context=*) ctx=${args[i]#*=} i=$((i + 1)) ;;
+	--config) cfg=${args[i+1]-} i=$((i + 2)) ;;
+	--config=*) cfg=${args[i]#*=} i=$((i + 1)) ;;
+	-l|--log-level|--tlscacert|--tlscert|--tlskey) i=$((i + 2)) ;;
+	-*) i=$((i + 1)) ;;
+	*) break ;;
+	esac
+done
+first= auto=
+if [ -s /run/kw-docker ]; then
+	while read -r name addr; do
+		[ -n "$first" ] || first=$name
+		dir=$cfg/contexts/meta/$(printf %s "$name" | sha256sum | cut -d' ' -f1)
+		meta="{\"Name\":\"$name\",\"Metadata\":{\"Description\":\"kwnode $name\"},\"Endpoints\":{\"docker\":{\"Host\":\"tcp://$addr:2375\",\"SkipTLSVerify\":false}}}"
+		[ "$(cat "$dir/meta.json" 2>/dev/null)" = "$meta" ] || { mkdir -p "$dir" && printf %s "$meta" >"$dir/meta.json"; } || die "cannot write $dir"
+	done </run/kw-docker
+	# Chosen already (docker context use): keep it; else the first node.
+	grep -qs '"currentContext"' "$cfg/config.json" && first=
+fi
+# The CLI's precedence: -H, --context, DOCKER_HOST, DOCKER_CONTEXT, the current context.
+if [ -z "$host" ] && [ -z "$ctx" ]; then
+	host=${DOCKER_HOST-}
+	if [ -z "$host" ] && [ -z "${DOCKER_CONTEXT-}" ] && [ -n "$first" ]; then
+		ctx=$first auto=1
+	elif [ -z "$host" ]; then
+		ctx=${DOCKER_CONTEXT:-$(sed -n 's/.*"currentContext": *"\([^"]*\)".*/\1/p' "$cfg/config.json" 2>/dev/null)}
+	fi
+fi
+if { [ -n "$host" ] && [ "${host#unix://}" = "$host" ]; } || { [ -z "$host" ] && [ -n "$ctx" ] && [ "$ctx" != default ]; }; then
+	if [ ! -x $real ]; then
+		need_root "installing the Docker CLI"
+		has_network || rc=127 die "the CLI is not installed yet, and installing it needs a network (this machine has none)"
+		install() { asroot apt-get install -y -q --no-install-recommends docker-cli </dev/null >&2; }
+		say "${sudo:+sudo }apt-get install docker-cli"
+		printf %s "$gray" >&2
+		install || { asroot apt-get update -q </dev/null >&2 && install; }
+		ok=$?
+		printf %s "$reset" >&2
+		[ $ok = 0 ] || rc=127 die "installing docker-cli failed"
+	fi
+	[ -z "$auto" ] || export DOCKER_CONTEXT=$ctx
+	exec "$real" "$@"
+fi
 
 # --- install --------------------------------------------------------------------
 # The data root on a file system that overlay2 can use: the data disk, else
@@ -73,7 +136,7 @@ write_conf() {
 installed() { [ -x $real ] && [ -x /usr/sbin/dockerd ] && [ -x /usr/bin/crun ]; }
 if ! installed || [ ! -e $conf ]; then
 	need_root "setting up Docker"
-	installed || awk '$2 == "00000000" { f = 1 } END { exit !f }' /proc/net/route 2>/dev/null ||
+	installed || has_network ||
 		rc=127 die "not installed yet, and installing it needs a network (this machine has none)"
 	[ -e $conf ] || write_conf || die "cannot write $conf"
 	if ! installed; then

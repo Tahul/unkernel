@@ -162,17 +162,78 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(a64_classify);
 
     // kwnode (node/): rents a machine's cores, memory and GPU to a guest;
-    // its remote cores run the native kwemu.
-    const kwnode_mod = b.createModule(.{
-        .root_source_file = b.path("node/src/main.zig"),
+    // its remote cores run the native kwemu, or with -Dwasmtime=DIR (an
+    // unpacked wasmtime-*-c-api release) also kwemu's JIT on Wasmtime: the
+    // wasm64 module node/src/exec_wasm.zig, embedded in kwnode.
+    const wasmtime_dir = b.option([]const u8, "wasmtime", "Directory of a Wasmtime C API release: builds kwemu-wasmtime and kwnode's Wasmtime executor (default: none)");
+    const exec_wasm = b.addExecutable(.{
+        .name = "kwnode-exec",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("node/src/exec_wasm.zig"),
+            .target = wasm64,
+            .optimize = lib_optimize,
+            .strip = lib_optimize != .Debug,
+            .imports = &.{.{ .name = "kw_h", .module = kw_h_wasm }},
+        }),
+    });
+    exec_wasm.entry = .disabled;
+    exec_wasm.rdynamic = true;
+    exec_wasm.export_table = true;
+    exec_wasm.root_module.linkLibrary(lib_wasm_jit);
+    const wasmtime_h = if (wasmtime_dir) |wt| blk: {
+        const wt_h = b.addTranslateC(.{
+            .root_source_file = .{ .cwd_relative = b.fmt("{s}/include/wasmtime.h", .{wt}) },
+            .target = native,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        wt_h.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{wt}) });
+        break :blk wt_h.createModule();
+    } else null;
+    const kwnode_wt = if (wasmtime_dir) |wt| blk: {
+        const embed = b.addWriteFiles();
+        _ = embed.addCopyFile(exec_wasm.getEmittedBin(), "kwnode-exec.wasm");
+        const m = b.createModule(.{
+            .root_source_file = b.path("node/src/wasmtime_exec.zig"),
+            .target = native,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "wasmtime", .module = wasmtime_h.? },
+                .{ .name = "kw_h", .module = kw_h_native },
+                .{ .name = "kwnode_exec_wasm", .module = b.createModule(.{ .root_source_file = embed.add("embed.zig", "pub const bytes = @embedFile(\"kwnode-exec.wasm\");\n") }) },
+            },
+        });
+        // Static: kwnode stays one file to copy to a node.
+        // libunwind for its Rust std comes with libc++.
+        m.link_libcpp = true;
+        m.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{wt}) });
+        m.linkSystemLibrary("wasmtime", .{ .preferred_link_mode = .static });
+        break :blk m;
+    } else b.createModule(.{
+        .root_source_file = b.path("node/src/wasmtime_stub.zig"),
         .target = native,
         .optimize = optimize,
         .imports = &.{.{ .name = "kw_h", .module = kw_h_native }},
     });
+    const kwnode_mod = b.createModule(.{
+        .root_source_file = b.path("node/src/main.zig"),
+        .target = native,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwnode_wasmtime", .module = kwnode_wt } },
+    });
     kwnode_mod.linkLibrary(lib_native);
     const kwnode = b.addExecutable(.{ .name = "kwnode", .root_module = kwnode_mod });
     b.installArtifact(kwnode);
-    const kwnode_unit = b.addTest(.{ .name = "kwnode-unit", .root_module = kwnode_mod });
+    // With safety checks: the fuzz tests look for out-of-bounds accesses.
+    const kwnode_unit_mod = b.createModule(.{
+        .root_source_file = b.path("node/src/main.zig"),
+        .target = native,
+        .optimize = .ReleaseSafe,
+        .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwnode_wasmtime", .module = kwnode_wt } },
+    });
+    kwnode_unit_mod.linkLibrary(lib_native);
+    const kwnode_unit = b.addTest(.{ .name = "kwnode-unit", .root_module = kwnode_unit_mod });
     const kwnode_e2e = b.addSystemCommand(&.{ "node", "--test" });
     kwnode_e2e.addFileArg(b.path("test/kwnode.test.ts"));
     kwnode_e2e.setEnvironmentVariable("KW_ZIG_OUT", b.getInstallPath(.prefix, ""));
@@ -181,22 +242,14 @@ pub fn build(b: *std.Build) void {
     const kwnode_test = b.step("kwnode-test", "Run kwnode's unit tests and test/kwnode.test.ts (a loopback node, the harness on remote cores)");
     kwnode_test.dependOn(&b.addRunArtifact(kwnode_unit).step);
     kwnode_test.dependOn(&kwnode_e2e.step);
-    // kwemu's JIT harness on Wasmtime (the planned executor for x86 nodes):
-    // -Dwasmtime=DIR names an unpacked wasmtime-*-c-api release.
-    if (b.option([]const u8, "wasmtime", "Directory of a Wasmtime C API release: builds kwemu-wasmtime (default: none)")) |wt| {
-        const wt_h = b.addTranslateC(.{
-            .root_source_file = .{ .cwd_relative = b.fmt("{s}/include/wasmtime.h", .{wt}) },
-            .target = native,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        wt_h.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{wt}) });
+    // kwemu's JIT harness on Wasmtime (node/bench/executors.mjs).
+    if (wasmtime_dir) |wt| {
         const wt_mod = b.createModule(.{
             .root_source_file = b.path("node/src/wasmtime_host.zig"),
             .target = native,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "wasmtime", .module = wt_h.createModule() }},
+            .imports = &.{.{ .name = "wasmtime", .module = wasmtime_h.? }},
         });
         wt_mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{wt}) });
         wt_mod.addRPath(.{ .cwd_relative = b.fmt("{s}/lib", .{wt}) });

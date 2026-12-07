@@ -38,6 +38,7 @@ import { ConsoleOrder, MAX_CPUS, type CpuBlocker, type CpuEndpoint, type CpuInit
 import { DisplayHost, type DisplayMode, type DisplayOption } from "./display.ts";
 import { InputHost, type InputState } from "./input.ts";
 import { Profiler, profileOff, type ProfileOptions, type SamplerHandle, type SamplerInit } from "./profile.ts";
+import { remoteCpuReport, remoteCpuStatsBuffer, type RemoteCpuReport } from "./kwnode/cpu.ts";
 import { JIT_MIRROR_WORDS, JitHost, jitBufFromMirror, jitStatsFromMirror, sumJitStats, type JitStats, type KwemuStats } from "./jit.ts";
 import { SoundHost, type SoundInOption, type SoundOption } from "./sound.ts";
 import { CameraHost, type CameraFrameStore, type CameraOption } from "./camera.ts";
@@ -258,7 +259,7 @@ export interface KernelConfig {
 	/** Start a secondary CPU's thread (Platform.spawnCpu); without it an SMP kernel gets one CPU. */
 	spawnCpu?: (init: CpuInit) => CpuEndpoint;
 	/**
-	 * Remote CPUs (kwnode-host.ts leaseRemoteCores), one range per node: `cores`
+	 * Remote CPUs (kwnode/cores.ts leaseRemoteCores), one range per node: `cores`
 	 * more CPUs numbered from `first`, whose user code runs on the cores of
 	 * the lease `lease` at `url` (CpuInit.remote). The ranges follow the `cpus`
 	 * local ones and each other. SMP only.
@@ -368,6 +369,14 @@ export interface KernelPoller {
 	awake(): void;
 }
 
+/** A remote CPU's counters (CpuInit.remote.stats) and where it runs. */
+interface RemoteCpuStats {
+	cpu: number;
+	lease: number;
+	core: number;
+	stats: Float64Array;
+}
+
 /**
  * One kernel instance. boot() resolves with an ExitResult when the kernel
  * halts, panics, traps, hits a host invariant or is stopped.
@@ -471,9 +480,11 @@ export class Kernel {
 	 * The other CPUs' threads before the kernel starts them (startCpu()):
 	 * instantiated, each waiting on its CpuInit.go.
 	 */
-	standby = new Map<number, { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array; go: Int32Array }>();
+	standby = new Map<number, { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array; remote?: RemoteCpuStats; go: Int32Array }>();
 	/** Standby threads dropped after they failed: their later messages are ignored. */
 	abandoned = new WeakSet<CpuEndpoint>();
+	/** The remote CPUs' counters (CpuInit.remote.stats), in the order they started. */
+	remoteStats: RemoteCpuStats[] = [];
 	/** With more than one CPU: the console ring every CPU writes (console-ring.ts). */
 	conRing: ConsoleRing | null = null;
 	/** What a full ring makes a CPU do: "wait" when another thread reads it, else this host reads it. */
@@ -650,6 +661,11 @@ export class Kernel {
 		return sumJitStats(this.jit.stats, this.jitMirrors.map(jitStatsFromMirror));
 	}
 
+	/** The remote CPUs' counters, as their threads last wrote them. */
+	remoteCpuReports(): RemoteCpuReport[] {
+		return this.remoteStats.map((r) => remoteCpuReport(r.cpu, r.lease, r.core, r.stats));
+	}
+
 	/** kwemu's counters per CPU (-Dkwemu-stats kernels; undefined for a CPU that has compiled nothing). */
 	kwemuStatsPerCpu(): (KwemuStats | undefined)[] {
 		return [this.jit.kwemuStats(), ...this.jitMirrors.map((m) => this.jit.kwemuStats(jitBufFromMirror(m)))];
@@ -712,14 +728,17 @@ export class Kernel {
 		this.secondaries.push(started.ep);
 		this.jitMirrors.push(started.jitMirror);
 		this.block.directCounters.push(started.blockCounters);
+		if (started.remote) this.remoteStats.push(started.remote);
 		return 0;
 	}
 
 	/** Start CPU `cpu`'s thread (Platform.spawnCpu); undefined, logged, if the platform cannot. */
-	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array } | undefined {
+	spawnCpuThread(cpu: number, idle: bigint, go: Int32Array | undefined, log: boolean): { ep: CpuEndpoint; jitMirror: Float64Array; blockCounters: Float64Array; remote?: RemoteCpuStats } | undefined {
 		const spawn = this.opts.spawnCpu!;
 		const flag = this.exports?.__wasm_init_memory_flag;
 		const jitMirror = new Float64Array(new SharedArrayBuffer(JIT_MIRROR_WORDS * 8));
+		const r = this.opts.remote?.find((x) => cpu >= x.first && cpu < x.first + x.cores);
+		const remote = r && { url: r.url, lease: r.lease, core: cpu - r.first, quantumMs: r.quantumMs, stats: remoteCpuStatsBuffer() };
 		const blockCounters = new Float64Array(new SharedArrayBuffer(DIRECT_COUNTER_WORDS * 8));
 		let ep: CpuEndpoint;
 		try {
@@ -733,10 +752,7 @@ export class Kernel {
 				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
 				blocks: this.block.directDisks(), blockCounters,
-				remote: (() => {
-					const r = this.opts.remote?.find((x) => cpu >= x.first && cpu < x.first + x.cores);
-					return r && { url: r.url, lease: r.lease, core: cpu - r.first, quantumMs: r.quantumMs };
-				})(),
+				remote,
 			});
 		} catch (e) {
 			if (log) this.log(`[host] cannot start CPU ${cpu}: ${(e as Error)?.message ?? e}`);
@@ -760,7 +776,7 @@ export class Kernel {
 				if (!dropped(msg)) this.fatal(msg);
 			},
 		});
-		return { ep, jitMirror, blockCounters };
+		return { ep, jitMirror, blockCounters, remote: remote && { cpu, lease: remote.lease.id, core: remote.core, stats: remote.stats } };
 	}
 
 	/**

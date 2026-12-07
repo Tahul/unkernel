@@ -5,10 +5,11 @@
 
 kwnode runs on another machine and gives an unkernel guest that machine's
 cores (as more CPUs), memory (as swap) and GPU (as the guest's Vulkan and
-GL renderer). The wire protocol is [PROTOCOL.md](PROTOCOL.md).
+GL renderer), its local services (the shared tree's NFS server) and its
+programs, run natively. The wire protocol is [PROTOCOL.md](PROTOCOL.md).
 
 ```sh
-zig build                                  # zig-out/bin/kwnode
+zig build                                  # zig-out/bin/kwnode; -Dwasmtime=DIR adds the Wasmtime executor
 zig-out/bin/kwnode --config kwnode.toml    # --check: validate and exit
 node js/cli.ts --cpus 2 --node 'ws://HOST:7443/#token=SECRET'   # --node-cores N
 ```
@@ -21,11 +22,24 @@ gpu   = true               # serve gpu_vk (and gpu_gl) to guests
 gpu_vk = "tcp:127.0.0.1:10210"        # node test/vk/relay.mjs --gpu
 gpu_gl = "unix:/run/kwnode/gl.sock"   # test/gl/stream-relay.js; empty: no GL
 gpu_smi = "tcp:127.0.0.1:10212"       # node smi-relay.mjs: the guest's nvidia-smi, read-only; empty: none
+gpu_frames = "tcp:127.0.0.1:10213"    # relay.mjs --frames-port: Vulkan frames encoded here; empty: read back
+executor = "native"        # or "wasmtime": kwemu's JIT on Wasmtime (a build with -Dwasmtime; Executors)
 listen = "0.0.0.0:7443"
 token  = "change-me"       # required; clients present it in their hello
 allow_origins = ["https://unkernel.example"]   # browsers' Origin ("*": any)
 name = "kwnode"
+services = ["nfs=tcp:127.0.0.1:2049"]   # name=tcp:HOST:PORT, name=tcp:HOST:LO-HI (as name:PORT), name=tcp:A.B.C.D/LEN:LO-HI (as name:IP:PORT) or name=unix:PATH guests may reach (SERVICE streams)
+exec = true                # run programs for guests (EXEC streams; Remote execution); default false
+# grace: reserved for a reconnect window; does nothing yet
 ```
+
+A page served over https may only open `wss://` connections. Put
+Tailscale's TLS in front of kwnode, tailnet only (not Funnel): `tailscale
+serve --bg --tls-terminated-tcp=7444 tcp://<tailscale IP>:7443`; the URL is
+then `wss://<node>.<tailnet>.ts.net:7444/#token=…` (the first connection
+waits about 30 s for the certificate), and `allow_origins` lists the
+page's origin, e.g. `["https://unkernel.example"]`. `tailscale serve
+--tls-terminated-tcp=7444 off` removes it.
 
 kwnode refuses a config that asks for more cores or memory than the machine
 gives (its CPUs and memory, within its cgroup's `cpu.max` and `memory.max`
@@ -37,25 +51,69 @@ a guest uses several nodes, their cores one CPU range after another.
 
 | File | What |
 | --- | --- |
-| `src/main.zig` | the daemon: config, the machine's limits, the listener, sessions, the lease and its joins, each core's executor thread, GPU relays, the swap store's messages |
-| `src/config.zig` | kwnode.toml (a flat TOML subset) |
-| `src/proto.zig` | frames, page encodings, the transport and KWNODE_NET |
-| `src/exec.zig` | a remote core: kwemu (the native library) on shadow page tables, write tracking, lazy write-back |
+| `src/main.zig` | the command line, the config checked against the machine, the listener |
+| `src/machine.zig` | what the machine gives: CPUs and memory, within its cgroup's limits |
+| `src/config.zig` | kwnode.toml (a flat TOML subset), the services' names and ranges |
+| `src/session.zig` | a connection: its handshake, its frames dispatched, its teardown; the hello watchdog |
+| `src/lease.zig` | leases: the cores and memory shared between guests, joins, which connection runs each core, the swap store's messages |
+| `src/stats.zig` | STATS: frames counted by type and direction, the reply's JSON |
+| `src/runner.zig` | a core's executor thread: its RUNs, so that INTERRUPT is read meanwhile |
+| `src/relay.zig` | GPU and SERVICE streams: bytes relayed to a local socket, on a thread of their own |
+| `src/proc.zig` | EXEC streams: a program's stdio, signals and exit, on a thread of its own |
+| `src/sandbox.zig` | the EXEC sandbox: bubblewrap, setpriv, the program's environment |
+| `src/proto.zig` | frames and page encodings |
+| `src/transport.zig` | the connection: raw TCP or WebSocket, KWNODE_NET, keepalive |
+| `src/exec.zig` | a remote core: kwemu on shadow page tables, write tracking, lazy write-back, on either executor |
+| `src/wasmtime_exec.zig` | the Wasmtime executor: a store per core, the host of kwemu's JIT imports (`wasmtime_stub.zig` without `-Dwasmtime`) |
+| `src/exec_wasm.zig` | the wasm64 module it runs: kwemu with its JIT, embedded in kwnode |
 | `src/swap.zig` | the swap store |
-| `src/wasmtime_host.zig` | `kwemu-wasmtime`: kwemu's wasm build with its JIT on Wasmtime (`-Dwasmtime=DIR`) |
+| `src/wasmtime_host.zig` | `kwemu-wasmtime`: the kwemu harness's JIT build on Wasmtime |
+| `src/wasmtime_common.zig` | what those two share: the engine's features, errors, function types |
+| `src/log.zig`, `src/sys.zig` | the log (a line on stderr per event); raw system calls' results as errors |
+| `smi-relay.mjs` | `gpu_smi`: this machine's `nvidia-smi`, read-only queries only |
+| `kwapp` | a program on the GPU in a headless X server, its screen streamed as NVENC video (Native GPU apps) |
 | `bench/executors.mjs` | the executors compared on the kwemu benchmark guests |
+| `bench/frames.mjs` | the node's hot paths without a kernel: RUN/EVENT round trips, swap store throughput, STATS, a SERVICE stream (`--echo`), the node's CPU per operation |
 | `bench/remote.sh` | a node's CPU (and with `--swap` its swap) against local ones in a booted guest, and a pipeline's output checked |
+| `bench/app.mjs` | a native GPU app from a client: frame rate, bitrate, latencies (`bench/app-probe.py`: the probe window), `--view`, `--png` |
+| `bench/traffic.mjs` | a booted guest's workloads on the node's CPU: wall time, round trips, bytes by frame type, and where the time went (Traffic) |
 
-The SDK side: `js/core/kwnode.ts` (the client), `kwnode-host.ts` (the
-lease, the GPU ports, the swap disk), `kwnode-cpu.ts` (a remote CPU,
-`wasm_remote_run`), createKernel's `nodes`, `nodeCores`, `nodeSwap`, and the
-CLI's `--node`, `--node-cores`. The kernel side: `KW_REMOTE_CPUS` in
-arch/wasm (kernel/patches/linux).
+The SDK side: `js/core/kwnode.ts` (the client; the head uses it too) and
+`js/core/kwnode/`, createKernel's `nodes`, `head`, `nodeCores`, `nodeSwap`,
+`nodeStats` and `onApp`, and the CLI's `--node`, `--node-cores`,
+`--node-stats`, `--head`:
 
-Tests: `zig build kwnode-test` (unit tests, then `test/kwnode.test.ts`: the
-config checks, handshake, lease, GPU streams, simulated delay, and the
-harness's guests on a remote core against local runs). The kernel paths
-were checked by hand (Measurements, below).
+| File | What |
+| --- | --- |
+| `nodes.ts` | createKernel's `nodes` and `head` on a guest: what each node serves, and when |
+| `cores.ts` | a node's cores leased for remote CPUs, as the kernel's worker joins them |
+| `cpu.ts`, `pages.ts` | a remote CPU (`wasm_remote_run`), its RUN frames and page encodings |
+| `swap.ts` | a lease's swap store as the guest's disk |
+| `gpu.ts`, `frames.ts` | the guest's GPU ports on the node's renderers; Vulkan frames decoded in the page |
+| `service.ts`, `network.ts` | a guest TCP connection as a SERVICE stream; /kw, the node addresses and the kw network |
+| `exec.ts`, `app.ts`, `bytes.ts` | EXEC streams; native GPU apps (`openApp`); the streams' records |
+| `head.ts` | the guest's link to a kwhead |
+| `report.ts` | `nodeStats()` and the CLI's `--node-stats` |
+| `commands/` | the guest's `kwrun` (direct, or through the head), `kwtop`, `kwapp` and `nvidia-smi` |
+
+`js/core/net-services.ts` relays a service's guest connections from the
+kernel's worker to the thread that holds the nodes. Tests (`pnpm
+test:kwnode`): `test/kwnode-sdk.test.ts` (no node) and
+`test/kwnode-live.test.ts` (a loopback node: `zig build` first; kwrun as
+root, set up as in Remote execution). The kernel side: `KW_REMOTE_CPUS` in arch/wasm
+(kernel/patches/linux).
+
+Tests: `zig build kwnode-test` (unit tests: config, page encodings,
+WebSocket messages, the swap store, a core's evictions; then
+`test/kwnode.test.ts`: the config checks, handshake, leases, GPU and
+service streams, simulated delay, STATS, the harness's guests on a remote
+core against local runs, and EXEC (as root, on a machine set up as in
+Remote execution; skipped elsewhere); Linux only). The kernel paths were
+checked by hand (Measurements, below).
+
+STATS (PROTOCOL.md, Statistics) reports the frames by type and direction
+since the node started and per lease, and each leased core's RUNs, time
+executing, pages in, written pages out and EVENTs.
 
 ## Remote cores
 
@@ -91,6 +149,9 @@ there. Inline and worker mode (the CLI with `--cpus 2` or more) both work.
   stays the kernel's; A is set only on pages sent, so reclaim can age them.
 - ptrace single-step and the profiler run on the local kwemu.
 - One executor thread per core (a thread per RUN cost more than a syscall).
+- Out of frames, a core forgets its clean pages and the address spaces,
+  tables included, that hold no written page (a process that exited
+  leaves its space behind); they fault in again.
 
 Limits:
 
@@ -104,19 +165,25 @@ Limits:
   that moves between the machines: research.
 - Writes into user memory through get_user_pages (O_DIRECT reads,
   process_vm_writev) are not in the log.
-- The node's executor is the native kwemu, without a JIT (Executors).
+- The native executor has no JIT; the Wasmtime one compiles slowly (Measurements).
 - No snapshots with remote CPUs, no CPU hotplug (a reboot attaches and
   detaches nodes), no grace window (a lost node gives its tasks SIGILL).
 
 ## Remote memory
 
 The lease's memory beyond the cores' page caches is a swap store on the
-node: the SDK attaches each node's as one of the last disks (`NodeSwapDisk`; in worker mode
-the worker joins the lease for it) and turns it on with `mkswap` and
-`swapon`, with `vm.page-cluster` 6 (64-page readahead: swap over a link is
-bound by round trips, not bandwidth). `free` shows it as swap, not RAM: memory that the kernel
-addresses directly has to be in the wasm memory. Its pages live in the
-node's memory only and end with the lease.
+node: the SDK attaches each node's as one of the last disks (`NodeSwapDisk`,
+on a connection of its own that joins the lease, in the kernel's thread, so
+swap I/O never waits behind GPU stream frames; requests in flight are not
+ordered, as the block layer's are not, and a read does not wait for an
+earlier write's packing) and turns it on with `mkswap` and
+`swapon`, with `vm.page-cluster` 6 and cluster readahead (`vma_ra_enabled`
+false: 64-page windows, where VMA readahead read 61-66 KiB per round trip;
++12-47% sequential swap-in, 2026-12-07): swap over a link is bound by round
+trips, not bandwidth. `free` shows it as swap, not RAM: memory that the kernel
+addresses directly has to be in the wasm memory. The store is one
+mapping of the node's memory, committed as pages are written; zero and
+discarded pages are given back, and it ends with the lease.
 
 ## Remote GPU
 
@@ -127,12 +194,541 @@ Vulkan device instead of SwiftShader), and the native `virgl_test_server`
 behind `test/gl/stream-relay.js` and vtest-bridge's helper. On a container
 with an NVIDIA driver, Vulkan needs GLVND's `libEGL.so.1` (the driver loads
 it), and Chromium needs `--disable-vulkan-surface` (relay.mjs passes it).
-Frames come back as the renderers send them (readback); encoding them on
-the node is not done.
+Vulkan frames: with `gpu_frames` (relay.mjs `--frames-port`) the renderer
+offers external present, encodes each presented image (WebCodecs in the
+relay's Chromium: H.264, else VP8), answering the present once its picture
+is queued (only the newest picture waits for a busy encoder; encode to
+output takes 8.8-9.5 ms median on the RTX 4090 at 720p and 1080p,
+2026-12-06), and the page decodes the stream (js/core/kwnode/frames.ts)
+for its compositor's external buffers: no pixels go through the guest. Its
+hello says `external.frames`, so the ICD commits at once and waits for a
+present's reply only before it renders into that image again. A frames
+client whose socket holds more than 512 KiB misses frames up to the next
+key frame, asked for when it drains. The page resolves the newest decoded
+frame at each commit, so a frame shows one commit late (the last one of a
+burst at the next commit).
+GL: `gpu_gl` points at `test/gl/stream-relay.js --listen PATH --relay
+ws://127.0.0.1:PORT/`, in front of `vtest-bridge helper --server SOCK
+--port PORT` and virglrenderer 1.3.0's `virgl_test_server
+--use-egl-surfaceless --no-fork --multi-clients --socket-path SOCK`
+(`gl/wasm/build.sh native`; Ubuntu 24.04's `virgl-server` 1.0.0 answers
+protocol version 2, which the bridge refuses). With the NVIDIA driver and
+Mesa both installed,
+`__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json`
+makes the server use NVIDIA's EGL. The page leaves guest GL to a resource
+machine with `gpu` ticked: no WebGL renderer, no virtio-gpu device (the
+vtest link only), `kw.gl=1` on the command line. RTX 4090 over a 36 ms
+round trip (2026-12-05): glmark2-es2 `--off-screen` 10, most scenes 13-14
+fps (two round trips a frame; GL frames are read back).
 
-## Measurements (2026-12-03)
+Without it, and for GL, frames come back as pixels (readback). DDNet's
+menu over a 53 ms internet round trip (2026-12-05): 4-10 fps read back,
+46-47 fps as frames, 0.15 ms per present in the guest, a few hundred
+bytes per frame.
 
-Container, i7-12700K (20 threads), 24 GiB, RTX 4090, loopback.
+## The shared tree
+
+`/kw` is one tree, at the same path on every machine and in the guest:
+power-gpu exports `/srv/kw` over NFSv4.2 (knfsd) and bind-mounts it at
+`/kw`; ipseity mounts it at `/kw` over the tailnet; the guest mounts it
+through a node's `nfs` service. `/kw/home/<user>` is a user's home,
+`/kw/data` shared data. Every write is the user `kwuser` (uid and gid 2900
+on every machine): the export squashes all clients to it, so the guest's
+root and a node's programs own the same files.
+
+```sh
+# the server (power-gpu): nfs-kernel-server
+groupadd -g 2900 kwuser && useradd -r -u 2900 -g 2900 -M -d /kw/home/user -s /usr/sbin/nologin kwuser
+mkdir -p /srv/kw/home/user /srv/kw/data /kw && chown -R kwuser:kwuser /srv/kw
+O=rw,fsid=0,no_subtree_check,all_squash,anonuid=2900,anongid=2900
+echo "/srv/kw 127.0.0.1($O,insecure) 100.120.65.76($O) 100.93.67.108($O)" >> /etc/exports
+printf '[nfsd]\nvers3=n\n' > /etc/nfs.conf.d/kw.conf       # NFSv4 only
+echo '/srv/kw /kw none bind 0 0' >> /etc/fstab && mount /kw
+systemctl restart nfs-server
+# a client (ipseity): nfs-common, the same kwuser
+echo '100.120.65.76:/ /kw nfs4 vers=4.2,_netdev,nofail,x-systemd.mount-timeout=30s 0 0' >> /etc/fstab
+mount /kw
+```
+
+Only loopback and the two tailnet addresses may mount it. Loopback is
+`insecure` (a source port above 1023): kwnode relays the guest's NFS from
+an ordinary socket. A guest that holds a lease on power-gpu's kwnode can
+thus read and write all of `/kw`, as its token's holder can anyway.
+
+1 GiB with `dd` (`conv=fsync` writes, reads after dropping caches;
+2026-12-07; the tailnet link 21 ms, ipseity's disk shared with other
+work):
+
+| | write | read |
+| --- | ---: | ---: |
+| ipseity, `/kw` over NFS | 61 MB/s | 52 MB/s |
+| ipseity, its own disk | 315 MB/s | 717 MB/s |
+| power-gpu, `/kw` (the bind mount) | 90 MB/s | 191 MB/s |
+| power-gpu, its own disk | 359 MB/s | 213 MB/s |
+
+Guest side: the SDK (`js/core/kwnode/network.ts`) serves the first node's
+`nfs` service at `10.0.2.4:2049` in the guest's network, each guest TCP
+connection a SERVICE stream (in worker mode the worker's network relays
+them to the thread that holds the node, `js/core/net-services.ts`), and
+once kwtty answers mounts it as root with `mount -t nfs4 -o
+vers=4.2,lookupcache=positive 10.0.2.4:/ /kw` (one `[host] /kw` line
+either way; without `lookupcache=positive` a file another machine made
+stays missing in the guest until its attribute cache expires, up to a
+minute). The kernel has the
+NFSv4.2 client (no v2, v3 or v4.0). From the Debian guest on the Mac to
+power-gpu (8 ms round trip; 100 MiB `dd`, 2026-12-07): 23 MB/s written
+(`conv=fsync`), 43 MB/s read after dropping caches.
+
+## Remote execution
+
+With `exec = true` (OFFER bit 8) a guest runs this machine's programs
+natively: `kwrun` in the guest opens an EXEC stream (PROTOCOL.md, Remote
+execution). Each runs on a thread of its own, sandboxed with bubblewrap:
+
+- as `kwuser` (bwrap runs as root, Ubuntu's AppArmor refusing user
+  namespaces to other users, then `setpriv` drops to kwuser with no
+  groups, no capability in any set, the bounding set included, and
+  `no_new_privs`); the guest's environment reaches the program alone
+  (`env -i` after setpriv), never bwrap or setpriv, which run as root;
+- seeing this machine's `/usr`, `/etc` (and `/bin`, `/lib` and the like)
+  read-only, so its native programs run, `/kw` read-write, a private
+  `/tmp`, its own `/proc` and `/dev`, and nothing else (no `/root`,
+  `/home`, `/run`, kwnode's files); network as the machine's;
+- in its own PID namespace, its own session and process group, with no
+  descriptor of kwnode's; it dies with kwnode.
+
+kwnode refuses to start with `exec = true` unless it runs as root and
+finds `/usr/bin/bwrap` (`apt install bubblewrap`), `setpriv`, the user
+`kwuser` and `/kw`. A program runs what this machine can run (amd64 here);
+through the head, the node is chosen by the program's ELF architecture
+among others (The head).
+
+Guest side: `kwrun [-n] [--on NODE] [--] CMD [ARGS...]` (a host command;
+`kwrun --list` lists the nodes) runs on the first node that offers exec,
+or NODE, with the guest process's stdio (a terminal if its stdin and
+stdout are one), `TERM`, `LANG`, `LC_*`, `KW_*`, `HOME=/kw/home/<user>`
+and a standard `PATH`, in the guest's directory if it is under `/kw`, else
+in the home (made if missing). Its exit status is the program's; a
+program killed by a signal kills kwrun by it. kwrun reads stdin, a
+terminal's typeahead too (`-n`: none, as `ssh -n`). Killing kwrun (Ctrl-C)
+closes the stream: the node hangs the program up. A program costs one
+round trip plus its spawn (the request goes with the OPEN). From the
+Mac (2026-12-07), the SDK's EXEC of `true`: power-gpu 14.9 ms at a
+5.2 ms ping, ipseity 52.7 ms at 25.2 ms (the sandbox's spawn is the rest);
+`kwrun -n true` in the Debian guest on power-gpu 19-38 ms, median 27;
+`gzip -9` of 20 MiB of random data 461 ms natively against 2415 ms in the
+guest (reading it over NFS), `seq 1 2000000 | awk` 291 ms against
+1993 ms.
+
+## Native GPU apps
+
+With `exec = true` and `gpu = true` (OFFER bit 9) EXEC programs also see
+the GPU's devices (`/dev/nvidia*`, `/dev/dri`), so a program runs on the
+machine's GPU with NVIDIA's own driver and its window streams to the
+client as video. This is the path for native programs; emulated ones keep
+guest Vulkan and GL (Remote GPU).
+
+`kwapp [--size 1920x1080] [--fps 120] [--codec h264|hevc] [--bitrate 30]
+[--] CMD [ARGS...]` (this directory; installed by hand as
+`/usr/local/bin/kwapp`) runs as the EXEC program and:
+
+- starts Xvfb on a free display, reachable only through its socket in the
+  sandbox's private `/tmp`, with requests up to 127 MiB (`-maxbigreqsize`:
+  a frame in one PutImage, see below); with no window manager, each
+  top-level window the program maps is moved to fill the screen and given
+  the keyboard;
+- runs CMD there: Vulkan presents to Xvfb directly; GLX goes to the GPU
+  through VirtualGL's faker on an EGL device (`LD_PRELOAD`, as `vglrun -d
+  egl`), Xvfb's own GLX being Mesa's in software;
+- grabs the screen at `--fps` (ffmpeg's x11grab) and encodes it with NVENC
+  for low latency: preset p1, `-tune ull`, zero latency, no B-frames, one
+  key frame then intra refresh (the stream is TCP: nothing is lost), VBR
+  capped at `--bitrate` Mbit/s with a two-frame buffer;
+- writes records `u32 length (type included), u8 type, payload` on stdout:
+  1 CONFIG (JSON: the WebCodecs codec string, width, height, fps, title,
+  the avcC or hvcC in base64), 2 FRAME (`u8 key, f64 encoded` (its wall
+  clock, ms), then one access unit of length-prefixed NAL units), 3 PONG
+  (`f64 sent, f64 now`);
+- reads input lines on stdin, into the X server (XTEST): `m X Y`, `b
+  BUTTON 1|0` (4 and 5 scroll), `k KEYSYM 1|0` (an X keysym name), and
+  `p T` (a PONG with T). At stdin's end it stops the program; its exit
+  status is the program's (128+N for signal N: 143 when kwapp stopped it,
+  137 when the program outlived SIGTERM by 5 s and was killed).
+
+The machine needs `xvfb`, `ffmpeg` with NVENC, `python3-xlib` and, for GL,
+`virtualgl` (power-gpu: VirtualGL 3.1.5's deb). SDK side:
+`js/core/kwnode/app.ts`, `openApp(node, {argv, env, cwd, size, fps, codec,
+bitrate})`: CONFIG and FRAME as callbacks (ready for a VideoDecoder),
+`input(line)`, `ping()` and `clock` (the best round trip and the node's
+clock offset), `close()`, `exit`.
+
+Guest side: `kwapp [--on NODE] [--size WxH] [--fps N] [--codec h264|hevc]
+[--bitrate MBIT] [--] CMD [ARGS...]` (a host command,
+`js/core/kwnode/commands/kwapp.ts`, offered when a node has OFFER bit 9) runs CMD on
+the first such node, or NODE, in /kw as `kwrun` does, and hands the session
+to createKernel's `onApp`, which shows it; its exit status is CMD's, and
+Ctrl-C or closing the window stops CMD (143). The stream goes to the node
+directly, with a head too (the head's output ring and its round trip are
+no place for video). Without `onApp` (the CLI) kwapp says so and exits 1.
+The page (`web/src/kwapps.ts`) opens a desktop window at the first CONFIG,
+the stream's size scaled to fit: a canvas, drawn in a VideoDecoder's
+output callback (hardware preferred, `optimizeForLatency`); keys go as the
+X keysym names of the US layout's keys, the pointer and buttons (wheel: 4
+to 7) at the stream's coordinates; its corner button shows frames a
+second, decode time, bitrate and encoded to shown. createKernel runs the
+nodes on its own thread, the page's in worker mode too, so nothing crosses
+to the kernel's worker.
+
+`node node/bench/app.mjs URL [--secs 10] [--codec h264|hevc] [--png FILE]
+[--view] (--probe | -- CMD...)` decodes the stream with this machine's
+ffmpeg (`--view`: shown by ffplay, view only; `--png`: the last frame).
+`--probe` runs `bench/app-probe.py`, a window that draws its wall clock in
+milliseconds as 42 squares and flips a square at each key press: drawn to
+encoded (the node), drawn to decoded here (motion to photon, through the
+pings' clock offset) and key press sent to the decoded picture that shows
+it (input to photon, on this clock alone).
+
+Mac (Apple silicon, ffmpeg 8.1 decoding in software) to power-gpu (RTX
+4090, driver 580; 3 ms round trip over Tailscale), 1920x1080 at 120 fps,
+H.264, 2026-12-07:
+
+| What | Median | p95 |
+| --- | --- | --- |
+| frames delivered | 120.0 fps | |
+| NVENC encode, a 1080p frame (ffmpeg `-benchmark_all`, H.264 and HEVC) | 3.2 ms | 3.6 ms |
+| drawn to encoded (waiting for the grab, grab, encode) | 5.6 ms | 6.6 ms |
+| encoded to arrived on the Mac | 3.0 ms | 4.2 ms |
+| encoded to decoded on the Mac | 4.2 ms | 5.1 ms |
+| motion to photon (drawn to decoded) | 9.8 ms | 11.2 ms |
+| input to photon (key press sent to the decoded picture) | 16.8 ms | 18.4 ms |
+
+The goal for input to photon, two round trips and 15 ms, is 21 ms here.
+HEVC measures the same within 1 ms. With the Mac loaded (load average
+19) the medians grow 2 ms and the p95s to 20-30 ms, all in its decoder.
+Bitrates: the probe 0.1 Mbit/s, glmark2's 1080p scenes 7 Mbit/s,
+`vkcube` filling the screen 30 Mbit/s (the cap); glmark2 renders at
+359 fps on the RTX 4090 through VirtualGL, `vkcube` and glmark2 both
+reach the client at 120 fps.
+
+The page in headless Chromium on the Mac (software decoding), to
+power-gpu, `kwapp --size 1280x720 --fps 60 vkcube`, inline and worker mode
+alike (2026-12-07): 60 fps, decode 2.8-2.9 ms, encoded to shown 8.2-9.6 ms,
+17.8 Mbit/s; xev saw the pointer at the stream's exact coordinates, the
+button and the key; Escape quit vkcube (exit 0) and closing the window
+stopped xev (143), each window going at the exit.
+
+Tearing: x11grab's grab is one request, atomic in the X server, so a
+frame the program presents in one request never tears. GL through
+VirtualGL is one XShmPutImage a frame (0 of 480 grabs tore). NVIDIA's
+Vulkan WSI puts a frame with PutImage, split at the X server's request
+limit (4 MiB by default: two requests at 1080p, eight at 4K); with Xvfb's
+limit at 127 MiB it is one. `node/bench/tear.c`, a Vulkan program
+showing one colour a frame, through kwapp at 3840x2160 (power-gpu,
+2026-12-07): 467 of 556 decoded frames torn before, 0 of 552 after. A
+client that draws a frame in many requests (core X in strips) still
+tears: there is no frame boundary to wait for. NVIDIA's Vulkan present to
+Xvfb is slow (the frame's bytes through the X socket): 27 ms a present
+at 1080p (37 fps), 109 ms at 4K (9 fps), whatever the present mode. Audio is not streamed. `openApp()` names its node; through the head, `kwrun kwapp …`
+(or `kwrun --gpu`) goes to a node whose programs see the GPU (The head).
+
+## The head
+
+kwhead ([head/README.md](head/README.md)) is the machine's control plane,
+a daemon on a server (ipseity, `ws://100.93.67.108:7445`, `wss://` on
+7446): it keeps the nodes of its `kwhead.toml` (their liveness and what
+they have free) and the programs it runs on them, by global ids, holding
+their EXEC streams so they outlive the tab or guest that started them. With
+createKernel's `head` (the CLI's `--head URL`) the guest's nodes come from
+the head and its `kwrun` goes through it: `kwrun --detach CMD` prints an
+id, `kwrun --ps` lists the head's programs, `kwrun --attach ID` shows one's
+output (the last 1 MiB kept, then live) and its exit status.
+
+The head places what runs without `--on` (head/README.md, Placement):
+nodes that lack the command, its architecture, a GPU asked with `--gpu`
+or a label asked with `--label` are left out, and the others are scored
+by their idle CPUs and free memory (a probe program on each node measures
+them every 2 s), whether they reach `/kw` over NFS (`--io` weighs it
+more), whether they have a GPU that the program would keep busy, and the
+round trip; `kwrun --why` shows the scores. An aarch64 program that no
+node runs runs in the guest. `kwrun --restart on-failure|always` makes
+the head start a program again when it ends, with backoff, on another
+node if its node is gone; `kwrun --ps` shows restarts and uptime, and
+`kwtop` the nodes' load, memory, GPU and traffic and the programs, live.
+For Docker, `docker --context "$(kwrun --place --gpu)" run …` picks the
+node's context by the same placement.
+
+Programs started at once spread: a start reserves the cores it asked on its
+node for 4 s, until the node's probe shows them busy. The registry survives
+the head: it is written atomically (fsync, rename), and a file the head
+cannot read is kept aside rather than stopping it. `pnpm test:head` tests
+the head (stand-in nodes; two real kwnodes when run as root next to a
+kwnode build).
+
+## Docker
+
+`docker` in the guest runs containers on a node with that node's Docker
+Engine: the CLI runs in the guest, the daemon, the containers and their
+GPU on the server, at native speed. Nothing is built for it: each node
+offers its Docker socket and its ports as services, and the guest's CLI
+reaches them over SERVICE streams.
+
+```toml
+# kwnode.toml, beside nfs (power-gpu) or alone (ipseity)
+services = ["nfs=tcp:127.0.0.1:2049", "docker=unix:/var/run/docker.sock", "port=tcp:127.0.0.1:1024-65535"]
+```
+
+The server needs Docker Engine (`docker.io`, or Docker's `docker-ce`)
+and, for `--gpus`, the NVIDIA Container Toolkit (`nvidia-ctk runtime
+configure --runtime=docker`); power-gpu and ipseity run Docker 29.9 with
+other containers of their own. `port=…:LO-HI` lets a guest open any
+port of the range on the node's loopback as `port:PORT` (PROTOCOL.md,
+Services).
+
+Guest side (`js/core/kwnode/network.ts`): each node that offers services
+gets an address in the guest's network, `10.0.2.100` for the first,
+`10.0.2.101` for the next, named after the node in `/etc/hosts` (a line
+ending in `# kwnode`). TCP to port 2375 there is the node's `docker`,
+TCP to any other port P its `port:P`. Nodes with a `docker` service are
+listed in `/run/kw-docker`, and the Debian image's `docker` shim
+(`guest/distro/debian/rootfs/usr/local/bin/docker`) makes a context of
+each (`tcp://ADDRESS:2375`). The first such node becomes the current
+context while the user has chosen none. For a remote daemon the shim
+installs only `docker-cli` (once, about 15 s with apt) and runs it; the
+local dockerd of the image runs only for `docker context use default`.
+
+```sh
+docker context ls                       # default, power-gpu *, ipseity
+docker run --rm alpine uname -m         # x86_64, on power-gpu
+docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+docker run -d -p 127.0.0.1:18080:80 nginx && curl power-gpu:18080
+docker context use ipseity              # or docker --context ipseity …, DOCKER_HOST
+```
+
+- **Ports**: a published port is reached at `NODE:PORT` in the guest
+  (kwnode connects to it on the node's loopback). Publish on
+  `127.0.0.1:` as above: a plain `-p 18080:80` also opens the port on the
+  server's public addresses. A port without a listener resets the
+  connection. Port 2375 at a node's address is always its Docker API.
+- **Volumes**: `/kw` is at the same path on every node and in the guest,
+  so `-v /kw/home/root:/w` mounts the same directory wherever the
+  container runs. On ipseity, `/kw` is an NFS mount that squashes every
+  user, so container files belong to kwuser. On power-gpu, `/kw` is a
+  local bind mount, so files a container makes as root stay root's: the
+  guest (kwuser over NFS) can read them but not change them. Use `-u
+  2900:2900` to write as kwuser.
+- **GPU**: `--gpus all` on power-gpu (its RTX 4090, driver 580). Other
+  nodes have none.
+- **Security**: the Docker socket is root on the server. Anyone with the
+  node's token can lease it and reach the socket, as with exec. The port
+  range opens the node's loopback services in the range to the guest.
+  That is fine for one person's machines on a tailnet, and no more: on a
+  shared node, leave `docker` and `port` out of `services`.
+
+The Alpine image has no shim: `apk add docker-cli` and `DOCKER_HOST=tcp://power-gpu:2375`.
+
+From the Debian guest on the Mac (2026-12-07; round trips 8 ms to
+power-gpu, 27 ms to ipseity; 10 runs each):
+
+| | power-gpu | ipseity |
+| --- | ---: | ---: |
+| `docker run --rm alpine true`, guest | 0.84-0.90 s | 0.60-0.76 s |
+| the same on the server | 0.65-0.93 s (outliers to 3.9 s) | 0.27-0.33 s |
+| `docker context show` in the guest (the CLI alone) | 0.14 s | 0.15 s |
+| sha256 of 4 GiB in `ubuntu:24.04`, started from the guest | 2.25 s | 14.0 s |
+| the same, natively on the server | 2.35 s | 11.8-12.1 s |
+
+A container runs as one started on the server (the same daemon; ipseity's
+container sha256 is 13.5-13.9 s started there too, a busy machine). On
+power-gpu, starting a container from the guest takes as long as starting it
+on the server, within the server's own variation. On ipseity it adds
+0.33 s: the CLI's start in the guest (0.15 s) and the API's sequential
+requests, each a round trip.
+
+## Network
+
+The nodes' containers are one flat private network. Each node has a Docker
+network `kw` with a /24 of `10.88.0.0/16`. WireGuard between the nodes'
+tailnet addresses routes each node's /24 to the other nodes. A container
+reaches any other container by IP, on any node, and the other container
+sees the real source address (no NAT between kw networks). For the
+internet, a container goes through its own node's NAT, as any Docker
+container does. Programs on a node (`kwrun`) reach every container too.
+The guest reaches the containers through a node's `net` service.
+
+| Node | `kw` | Mesh address |
+| --- | --- | --- |
+| power-gpu | `10.88.1.0/24` | `10.88.0.1` |
+| ipseity | `10.88.2.0/24` | `10.88.0.2` |
+
+```sh
+# on the node; ipseity: 2 for N
+docker run -d --network kw --name web nginx:alpine          # 10.88.2.x
+docker run -d --network kw --ip 10.88.2.10 nginx:alpine     # a fixed address
+# on any other node, or in the guest
+curl http://10.88.2.10/
+```
+
+Why not Tailscale subnet routes: the tailnet's admin console must approve
+an advertised route, and this tailnet has no `autoApprovers` (2026-12-07:
+`tailscale set --advertise-routes` left `PrimaryRoutes` empty). Static
+routes into `tailscale0` do not help either: Tailscale drops packets for
+addresses outside a peer's approved routes. The mesh is plain `wg-quick`
+over the tailnet. Its UDP passes the tailnet's ACL, so it needs no admin
+and no public port. Each packet is encrypted twice.
+
+Setup on node N (power-gpu 1, ipseity 2), with Docker 29:
+
+```sh
+docker network create --subnet 10.88.N.0/24 --gateway 10.88.N.1 \
+  -o com.docker.network.bridge.name=kw0 \
+  -o com.docker.network.bridge.gateway_mode_ipv4=nat-unprotected kw
+apt install wireguard-tools
+umask 077; wg genkey > /etc/wireguard/kwmesh.key; wg pubkey < /etc/wireguard/kwmesh.key
+echo 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="tailscale0", ATTR{tx_queue_len}="4000"' > /etc/udev/rules.d/90-kwmesh.rules
+# /etc/wireguard/kwmesh.conf as below, then
+systemctl enable --now wg-quick@kwmesh
+```
+
+```ini
+# /etc/wireguard/kwmesh.conf on power-gpu (N = 1)
+[Interface]
+Address = 10.88.0.1/32
+ListenPort = 51888
+MTU = 1220
+PostUp = wg set %i private-key /etc/wireguard/kwmesh.key
+PostUp = ip link set tailscale0 txqueuelen 4000
+PostUp = ip route add unreachable 10.88.0.0/16
+PostUp = iptables -t nat -I POSTROUTING -s 10.88.0.0/16 -d 10.88.0.0/16 -j RETURN
+PostUp = iptables -t mangle -A FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = ip route del unreachable 10.88.0.0/16
+PostDown = iptables -t nat -D POSTROUTING -s 10.88.0.0/16 -d 10.88.0.0/16 -j RETURN
+PostDown = iptables -t mangle -D FORWARD -o %i -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+
+[Peer]
+# ipseity; one [Peer] per other node
+PublicKey = <its kwmesh.key's public key>
+Endpoint = 100.93.67.108:51888
+AllowedIPs = 10.88.0.2/32, 10.88.2.0/24
+```
+
+What each setting does:
+
+- `nat-unprotected`: in Docker's default `nat` mode, other hosts cannot
+  reach a container's unpublished ports by routing. This mode removes
+  that block and keeps the NAT for the internet. The existing networks
+  and containers of the node do not change.
+- The `RETURN` rule comes before Docker's masquerade. It keeps the source
+  address of traffic between kw networks.
+- The `unreachable` route makes an address outside every node's /24 fail
+  at once. Without it, the packet leaves by the default route and times
+  out.
+- `MTU = 1220`: the MTU of `tailscale0` (1280) less WireGuard's 60 bytes.
+  The MSS clamp fits forwarded TCP to it.
+- `txqueuelen 4000`: the mesh sends bursts, and they overflowed the
+  500-packet queue of `tailscale0`: about 1000 drops (and as many TCP
+  retransmits) in a 5 s iperf3 run, and a third of the throughput. The
+  udev rule sets the queue again when tailscaled makes a new
+  `tailscale0`.
+
+A new node needs a free /24, a `[Peer]` for it on each other node, and
+the other nodes as its own peers.
+
+- **Names**: Docker's DNS resolves container names on the same node
+  only. Across nodes, use addresses (`--ip` to fix them).
+- **Ports**: no route to `10.88.0.0/16` reaches other tailnet devices,
+  because such routes need the admin's approval. For the user's devices,
+  publish on the node's tailnet address: `-p 100.93.67.108:8080:80` is
+  then `http://ipseity:8080` from any device on the tailnet, and nowhere
+  else. For the guest's `NODE:PORT` (Docker, above), publish on
+  `127.0.0.1:`. Both may be given. The guest reaches any container at its
+  own address, without publishing.
+
+Guest side: a node with `net=tcp:10.88.0.0/16:1-65535` in `services`
+accepts SERVICE streams `net:IP:PORT` to any address of that network
+(PROTOCOL.md, Services). The SDK (`js/core/kwnode/network.ts`) serves
+`10.88.0.0/16` in the guest's network (`NetStack.serve()` with a network)
+from the first node that offers services. Each guest TCP connection to
+that network becomes one such stream, and the log says
+`[host] kw network: 10.88.0.0/16 (TCP) through kwnode NAME`. Only TCP
+goes this way: ping and UDP to the network do not work. Give the nearest
+node first (`--node`, or the head's order): the guest reaches the other
+nodes' containers through it and the mesh. Every node should have the
+same `net` service: a node without it resets every connection.
+
+The guest uses the node's stream, not Tailscale in the guest (`net.tailscale`
+with `acceptRoutes`), for three reasons: the routes would need the same
+approval; a tab has no UDP, so every packet would go through a DERP relay;
+and the guest would need an auth key. The stream rides the connection the
+guest already has, with its token.
+
+If an address of a node's /24 has no container, a connect to it fails
+after about 3 s (the ARP timeout). kwnode makes a SERVICE stream's
+connection on the session's reader, so in those 3 s that guest's other
+streams and remote CPUs on the node wait too.
+
+Measured 2026-12-07: power-gpu and ipseity are 21 ms apart on the
+tailnet (a direct IPv6 path); the Mac is on power-gpu's LAN (6 ms to its
+node) and 23 ms from ipseity. iperf3 ran 5 s, several runs; one run each
+way fell to 5-130 Mbit/s on both paths and is left out.
+
+| | Tailnet | kw |
+| --- | ---: | ---: |
+| ping, power-gpu to ipseity, node to node | 20.7 ms | 21.2 ms (mesh addresses) |
+| ping, container to container (both ways) | | 21.2-21.5 ms |
+| iperf3 power-gpu to ipseity, node to node | 565-704 Mbit/s | 659-680 Mbit/s |
+| the same, container to container | | 588-660 Mbit/s |
+| iperf3 ipseity to power-gpu, node to node | 814-837 Mbit/s | 471-496 Mbit/s |
+| the same, container to container | | 490-496 Mbit/s |
+
+From ipseity, the mesh reaches about 60% of the tailnet. The likely cause
+is the second encryption on ipseity, a busy machine. From the Debian
+guest on the Mac (`curl`, 5 runs):
+
+| | Connect | Request |
+| --- | ---: | ---: |
+| ipseity's container, through power-gpu's node | 28-43 ms | 58-76 ms |
+| ipseity's container, through ipseity's node | 24-33 ms | 52-71 ms |
+| power-gpu's container, through power-gpu's node | 8-11 ms | 16-26 ms |
+| power-gpu's container, through ipseity's node | 46-50 ms | 92-103 ms |
+| ipseity's port published on `127.0.0.1`, `ipseity:18090` | 25-28 ms | 48-54 ms |
+| the Mac itself (no guest), ipseity's port published on its tailnet address | 25-31 ms | 49-54 ms |
+
+A 64 MiB download into the guest: 37 MB/s from ipseity's container and
+52 MB/s from power-gpu's (both through power-gpu's node; the guest's own
+network stack sets the rate). A port with no listener is refused in one
+round trip (43 ms). An address outside every /24 is refused at once
+(7 ms). A missing container's address is refused after 3.1 s.
+
+## Traffic
+
+STATS (PROTOCOL.md) gives a lease's frames by type and each core's RUNs,
+execution time, pages and events. The SDK counts its own frames per
+connection (`KwNode.traffic()`), and each remote CPU its RUNs, the events
+that ended them, and the time preparing RUNs and waiting for EVENTs.
+`vm.nodeStats()` (createKernel's `nodeStats` keeps it through the exit) puts
+both together, and the CLI's `--node-stats` prints it at exit.
+`node bench/traffic.mjs URL [--json]` runs syscall, fork-exec, pipeline,
+compute, memory and swap workloads on the node's CPU and splits each one's
+time into host prep, node execution, network plus node, and the rest.
+
+## Executors
+
+`executor = "native"` (the default) runs each remote core on the native
+kwemu, without a JIT. `executor = "wasmtime"` (a kwnode built with
+`-Dwasmtime=DIR`, Wasmtime linked statically; OFFER bit 3 instead of bit
+2) runs it on kwemu's wasm build with its JIT (`src/exec_wasm.zig`,
+embedded) in a Wasmtime store of its own. exec.zig keeps the shadow page
+tables, write tracking and write-back natively, on bytes in the store's
+memory, which the node maps itself so that it never moves. A store frees
+compiled modules only when it is deleted (about 35 KiB each), so after
+2048 of them the core moves to a new store on the same memory. Spectre
+bounds-check hardening stays on: several leases share the process.
+Switches for measurements: `KWNODE_JIT=0`, `KWNODE_JIT_EAGER=1`,
+`KWNODE_JIT_RECYCLE=N`, `KWNODE_WASMTIME_OPT=0`.
+
+## Measurements
+
+Container, i7-12700K (20 threads), 24 GiB, RTX 4090, loopback (2026-12-03).
 
 Remote CPU against local CPU, the SMP kernel booted with `--cpus 2` and a
 2-core node, the same guests pinned with taskset, outputs identical:
@@ -162,15 +758,10 @@ pipeline 8.5 s (0.04). The same on one machine with KWNODE_NET at 6.6, 31
 and 81 ms scales with the round trip. Swap under memory pressure (sort in
 256 MiB): 5.9 s on a local swap file, 129 s on the node's at page-cluster 3,
 94 s at 6; streaming through swap 1.7 s, 95 s and 33 s. Those swapped pages
-compressed 30x with zstd -1 (text).
-
-On the way: a thread per RUN made a syscall 729 us (now 36), every task
-moved to a remote CPU ran in the coherent mode (the CPU it left kept its
-mm loaded, idle, and counted as running it), and log entries read as the
-last mm's lost another mm's writes (a pipeline gave wrong output 1 to 2
-runs in 10, a loader once read a stale ELF header; 50 of 50 correct since), a page fault
-per page of fresh memory made `kbench mem` 48 s (now 0.21), the host's
-check of every page before each run made `sieve` 1.39 s.
+compressed 30x with zstd -1 (text). With packed swap I/O (2026-12-05): the
+sort took 181-253 s against 250-283 s on a 23 ms link and stayed about
+500 s on a 50 ms internet link (latency-bound); 256 KiB requests moved
+1.4-2.4x faster.
 
 - kwtest (`--initrd base-test`) on a remote CPU, on both remote CPUs, and
   on a local and a remote CPU together: 0 failures. The A64 test guests and
@@ -178,7 +769,10 @@ check of every page before each run made `sieve` 1.39 s.
 - Swap: a 400 MiB program in a 222 MiB guest, verified page by page: 2.3 s
   on a local CPU, 24-54 s on a remote one (each reclaimed page the node
   holds costs an interrupt and a round trip); about 280,000 pages out and
-  625,000 in over three runs.
+  625,000 in over three runs. Reclaim now flushes once per batch (kernel
+  smp.md); over a 23 ms link (2026-12-06) a remote task larger than the
+  guest swaps in about 20 pages a second, two round trips each (the read
+  from the node's swap, then the page to the node's core).
 - GPU: in the Debian guest, `vulkaninfo` and the 11 programs of
   `test/vk/guest` (`vk/icd/build.sh`) pass on the node's RTX 4090
   (WebGPU adapter "nvidia lovelace"); `glmark2-es2 --off-screen` build:
@@ -204,8 +798,27 @@ Executors, guest MIPS (`node node/bench/executors.mjs`, medians of 3, the
 
 Wasmtime (Cranelift) runs kwemu's JIT correctly, 1.4-3.2x the native
 kwemu, but V8 is faster on 4 of 6 and compiles faster (Wasmtime: 118 ms of
-522 on fp). Neither is kwnode's executor yet: that needs a wasm build of
-exec.zig behind the RUN loop.
+522 on fp). A kwnode core on loopback (2026-12-05, `bench/executors.mjs`):
+the Wasmtime executor 1.2-2.9x the native one (sha 890 against 310 MIPS,
+fp 197 against 91). Over a link round trips dominate: awk 5M iterations
+at 22 ms took 14.6 s against 17.2 s (8.9 s against 11.0 s in kwemu).
+Cranelift compiles at about 1.2 ms per KiB of module (V8: 30-50 us);
+Spectre bounds-check hardening off would give +18-49%.
+
+The node's own costs (2026-12-06, ipseity: 8 x86-64 cores, shared with
+other work, loopback, `bench/frames.mjs --pid`, raw TCP): a RUN/EVENT
+round trip of a one-instruction guest costs the node about 27 us of CPU,
+5 us of it user time (the rest is the kernel's: loopback TCP, two thread
+wake-ups); a page written in the run adds about 1 us (its XOR encoding
+about 0.3 us). A 256 KiB swap request: 100-130 us for BLK_WRITE,
+BLK_READ and BLK_WRITEZ (240 us writing fresh pages), 2.7 ms for
+BLK_READZ (deflate on the node, about 90 MiB/s per connection). Over
+WebSocket the same within 30 us; the clients (Node) set the throughput.
+On 2026-12-07 (same machine, load average 11): a STATS round trip costs
+about 25 us of node CPU; through a SERVICE stream to an echo server
+(`--echo`), 64-byte round trips about 37-50 us and 64 KiB chunks about
+85-105 us each (450-520 MiB/s), the same as before the relay's write
+queue within the noise.
 
 ## Not done
 

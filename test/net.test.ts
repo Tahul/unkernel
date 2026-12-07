@@ -9,8 +9,9 @@ import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import dgram from "node:dgram";
-import { NetStack, UDP_IDLE_MS, ip4, ip4str, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetTunnel } from "../js/core/net.ts";
+import { NetStack, UDP_IDLE_MS, ip4, ip4str, parseNetwork, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetService, type NetTunnel } from "../js/core/net.ts";
 import { fold, sum16 } from "../js/core/net-checksum.ts";
+import { NetServiceOwner, NetServiceWorker } from "../js/core/net-services.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
 import { wispBackend } from "../js/core/net-wisp.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
@@ -344,6 +345,38 @@ test("TCP to a refused port gets RST; unknown segment gets RST", async () => {
 	stack.send(tcp(40001, ip4("10.0.2.2"), port, 5, 77, 16));
 	assert.equal(out[1]!.flags, 4);
 	assert.equal(out[1]!.seq, 77);
+});
+
+test("served networks: the most specific one takes a SYN, with its address; served addresses first; the rest to the backend", () => {
+	const seen: string[] = [];
+	const conn = { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+	const svc = (tag: string): NetService => (_ev, port, address) => (seen.push(`${tag} ${address}:${port}`), conn);
+	const { stack } = mkStack({ connect: ({ host, port }) => (seen.push(`backend ${host}:${port}`), conn) });
+	stack.serve(0, svc("wide"), "10.88.0.0/16");
+	stack.serve(0, svc("narrow"), "10.88.2.77/24");
+	stack.serve(0, svc("one"), "10.88.2.5");
+	let sport = 40000;
+	const syn = (dst: string, port: number) => stack.send(tcp(sport++, ip4(dst), port, 1, 0, 2));
+	syn("10.88.2.10", 80);
+	syn("10.88.1.5", 22);
+	syn("10.88.2.5", 443);
+	syn("10.89.0.1", 80);
+	stack.serve(0, null, "10.88.2.0/24");
+	syn("10.88.2.10", 81);
+	assert.deepEqual(seen, ["narrow 10.88.2.10:80", "wide 10.88.1.5:22", "one 10.88.2.5:443", "backend 10.89.0.1:80", "wide 10.88.2.10:81"]);
+	for (const bad of ["10.88.0.0/33", "10.88.0/16", "10.256.0.0/16", "10.88.0.0"]) assert.equal(parseNetwork(bad), null, bad);
+});
+
+test("served networks in worker mode: the owner's service gets the guest's destination", () => {
+	const seen: string[] = [];
+	const conn = { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+	const { stack } = mkStack({ connect: () => assert.fail("not the backend") });
+	let owner: NetServiceOwner;
+	const worker = new NetServiceWorker((m) => owner.receive(m));
+	owner = new NetServiceOwner((m) => worker.receive(stack, m));
+	owner.serve(0, (_ev, port, address) => (seen.push(`${address}:${port}`), conn), "10.88.0.0/16");
+	stack.send(tcp(40000, ip4("10.88.2.10"), 80, 1, 0, 2));
+	assert.deepEqual(seen, ["10.88.2.10:80"]);
 });
 
 test("TCP echo through the direct backend: handshake, data both ways, close", async () => {

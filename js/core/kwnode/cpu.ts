@@ -27,16 +27,22 @@
 // Lazy write-back: at a tick (KW_EV_BUDGET) the node keeps what it wrote;
 // any other event brings it, and so does wasm_remote_sync(), which the
 // kernel calls before it touches user memory, flushes or leaves the mm.
-// Universal: no node: imports, no DOM.
+//
+// Threads: a RemoteCpu lives on its CPU's thread, one RUN at a time (the
+// kernel awaits each wasm_remote_run through JSPI); it reads PTEs other
+// CPUs may change, as one 64-bit value (#pte), and sets A and D with
+// atomic ORs. Its stats go to a SharedArrayBuffer CPU 0's host reads
+// (`mirror`). Universal: no node: imports, no DOM.
 
-import { KwNode } from "./kwnode.ts";
+import { KWNODE_COUNTERS, KwNode, trafficOf, type KwNodeTraffic } from "../kwnode.ts";
+import { FrameBuilder, PAGE, decodePage } from "./pages.ts";
 
 /** struct kw_cpu (include/kw_emu.h) field offsets; the same layout in the lowered kernel. */
 const CPU_PGD = 8, CPU_IRQ = 16, CPU_BUDGET = 24, CPU_ICOUNT = 32, EV_KIND = 40, EV_ACCESS = 44, EV_ADDR = 48, EV_INSN = 56;
 const REGS_SIZE = 800;
-const EV_BUDGET = 0, EV_FAULT = 2, EV_INTERRUPT = 6, EV_ILLEGAL = 3;
-const PAGE = 4096;
-const PTE_V = 1n, PTE_R = 2n, PTE_W = 4n, PTE_X = 8n, PTE_U = 16n, PTE_A = 64n, PTE_D = 128n;
+const EV_BUDGET = 0, EV_SYSCALL = 1, EV_FAULT = 2, EV_INTERRUPT = 6, EV_ILLEGAL = 3;
+const PTE_A = 64n, PTE_D = 128n;
+const PTE_V32 = 1, PTE_R32 = 2, PTE_W32 = 4, PTE_X32 = 8, PTE_U32 = 16, PTE_A32 = 64, PTE_D32 = 128;
 const PPN_MASK = (1n << 44n) - 1n;
 const PERM_R = 1, PERM_W = 2, PERM_X = 4;
 const T_RUN = 0x10;
@@ -45,7 +51,6 @@ const LOG_ENTRIES = 256, LOG_WLOG = 8, LOG_SHARED = 16, LOG_E = 24, WLOG_ENTRIES
 /** The RUN quantum while the mm is on other CPUs too: their view of this CPU's writes is this late. */
 const SHARED_QUANTUM_NS = 2_000_000n;
 const RUN_DROP = 1, RUN_LAZY = 2;
-const ENC_ZERO = 0, ENC_RAW = 1, ENC_RLE = 2, ENC_XOR_RLE = 3;
 
 interface Held {
 	pfn: number;
@@ -53,134 +58,83 @@ interface Held {
 	copy: Uint8Array;
 }
 
+/** RemoteCpuStats in the order RemoteCpuOptions.mirror keeps them. */
+const STAT_KEYS = ["runs", "syncs", "scans", "ticks", "syscalls", "faults", "interrupted", "otherEvents", "localMs", "waitMs", "pagesSent", "pushes", "invalidations", "dirty", "interrupts"] as const;
+export const REMOTE_CPU_STATS = STAT_KEYS.length;
+
+/** A remote CPU's counters, as CPU 0's host reads them (InstanceStats.kwnode). */
+export interface RemoteCpuReport {
+	cpu: number;
+	/** Its node's lease (KwNodeLease.id) and the core of it. */
+	lease: number;
+	core: number;
+	stats: RemoteCpuStats;
+	/** Its own connection's (RUN, EVENT, DIRTY, SYNC, ...). */
+	traffic: KwNodeTraffic;
+}
+
+/** CpuInit.remote.stats's buffer: the RemoteCpu's stats, then its connection's counters. */
+export const remoteCpuStatsBuffer = (): Float64Array => new Float64Array(new SharedArrayBuffer((REMOTE_CPU_STATS + KWNODE_COUNTERS) * 8));
+
+export function remoteCpuReport(cpu: number, lease: number, core: number, m: Float64Array): RemoteCpuReport {
+	const stats = Object.fromEntries(STAT_KEYS.map((k, i) => [k, m[i]!])) as unknown as RemoteCpuStats;
+	return { cpu, lease, core, stats, traffic: trafficOf(m.subarray(REMOTE_CPU_STATS)) };
+}
+
 export interface RemoteCpuOptions {
-	/** Pages kept on the node (and copied here); beyond it the oldest are invalidated. Default 16384 (64 MiB). */
+	/**
+	 * Pages kept on the node (and copied here); beyond it the oldest are invalidated. Default 65536
+	 * (256 MiB, a core's page cache on the node): a smaller set sends a working set larger than
+	 * it again and again (64 MiB written and read: 2843 RUNs and 141.6 MB sent at 16384, 658 and 6.4 MB at 65536).
+	 */
 	maxHeld?: number;
 	/** Pages sent with a missing one (its aligned block); doubles on sequential misses up to 256. Default 16. */
 	prefetch?: number;
 	/** Longest RUN before the node returns KW_EV_BUDGET (the kernel's tick on this CPU), ms. Default 20. */
 	quantumMs?: number;
 	log?: (msg: string) => void;
+	/** Where to copy the stats after each RUN (REMOTE_CPU_STATS, on a SharedArrayBuffer CPU 0's host reads with remoteCpuReport()). */
+	mirror?: Float64Array;
 }
 
 export interface RemoteCpuStats {
 	runs: number;
 	syncs: number;
+	/** RUNs that checked every page held, bytes too (the log overflowed, the mm moved or is shared). */
 	scans: number;
+	/** RUNs by the event that ended them: KW_EV_BUDGET (the quantum), KW_EV_SYSCALL, KW_EV_FAULT, KW_EV_INTERRUPT, any other. */
 	ticks: number;
+	syscalls: number;
+	faults: number;
+	interrupted: number;
+	otherEvents: number;
+	/** Milliseconds preparing RUNs here (the log, page checks, encoding), and from sending each to its EVENT. */
 	localMs: number;
 	waitMs: number;
 	pagesSent: number;
 	pushes: number;
 	invalidations: number;
 	dirty: number;
+	/** IPIs passed on as INTERRUPT while a RUN was on the node. */
 	interrupts: number;
 }
 
-class Frame {
-	b: Uint8Array<ArrayBuffer> = new Uint8Array(1 << 16);
-	n = 0;
-	#grow(k: number): void {
-		if (this.n + k <= this.b.length) return;
-		let len = this.b.length;
-		while (len < this.n + k) len *= 2;
-		const nb = new Uint8Array(len);
-		nb.set(this.b.subarray(0, this.n));
-		this.b = nb;
-	}
-	u8(v: number): void {
-		this.#grow(1);
-		this.b[this.n++] = v;
-	}
-	u16(v: number): void {
-		this.u8(v & 0xff);
-		this.u8(v >> 8);
-	}
-	u32(v: number): void {
-		this.#grow(4);
-		new DataView(this.b.buffer).setUint32(this.n, v >>> 0, true);
-		this.n += 4;
-	}
-	u64(v: bigint | number): void {
-		this.#grow(8);
-		new DataView(this.b.buffer).setBigUint64(this.n, BigInt(v), true);
-		this.n += 8;
-	}
-	bytes(s: Uint8Array): void {
-		this.#grow(s.length);
-		this.b.set(s, this.n);
-		this.n += s.length;
-	}
-	/** A page against zero: zero, runs, or raw (proto.zig Builder.page). */
-	page(p: Uint8Array): void {
-		let nz = -1;
-		for (let i = 0; i < PAGE; i++) if (p[i]) { nz = i; break; }
-		if (nz < 0) return this.u8(ENC_ZERO);
-		const at = this.n;
-		this.u8(ENC_RLE);
-		let i = 0;
-		while (i < PAGE) {
-			let z = i;
-			while (z < PAGE && p[z] === 0) z++;
-			let e = z;
-			while (e < PAGE) {
-				if (p[e] !== 0) { e++; continue; }
-				let k = e;
-				while (k < PAGE && k < e + 8 && p[k] === 0) k++;
-				if (k === PAGE || k === e + 8) break;
-				e = k;
-			}
-			this.u16(z - i);
-			this.u16(e - z);
-			this.bytes(p.subarray(z, e));
-			i = e;
-		}
-		if (this.n - at > PAGE + 1) {
-			this.n = at;
-			this.u8(ENC_RAW);
-			this.bytes(p);
-		}
-	}
-	done(): Uint8Array<ArrayBuffer> {
-		return this.b.slice(0, this.n);
-	}
-}
-
-/** Decodes a page (any encoding) into `out`, which holds the base for XOR; returns the next offset. */
-function decodePage(f: Uint8Array, o: number, out: Uint8Array): number {
-	const enc = f[o++]!;
-	if (enc === ENC_ZERO) {
-		out.fill(0);
-		return o;
-	}
-	if (enc === ENC_RAW) {
-		out.set(f.subarray(o, o + PAGE));
-		return o + PAGE;
-	}
-	if (enc !== ENC_RLE && enc !== ENC_XOR_RLE) throw new Error(`kwnode: bad page encoding ${enc}`);
-	if (enc === ENC_RLE) out.fill(0);
-	let i = 0;
-	while (i < PAGE) {
-		const z = f[o]! | (f[o + 1]! << 8), n = f[o + 2]! | (f[o + 3]! << 8);
-		o += 4;
-		i += z;
-		if (i + n > PAGE) throw new Error("kwnode: bad page runs");
-		if (enc === ENC_RLE) out.set(f.subarray(o, o + n), i);
-		else for (let k = 0; k < n; k++) out[i + k]! ^= f[o + k]!;
-		o += n;
-		i += n;
-	}
-	return o;
-}
-
 export class RemoteCpu {
-	readonly stats: RemoteCpuStats = { runs: 0, syncs: 0, scans: 0, ticks: 0, localMs: 0, waitMs: 0, pagesSent: 0, pushes: 0, invalidations: 0, dirty: 0, interrupts: 0 };
+	readonly stats = Object.fromEntries(STAT_KEYS.map((k) => [k, 0])) as unknown as RemoteCpuStats;
+	#mirror: Float64Array | undefined;
+	#f = new FrameBuilder();
+	/** A page being decoded (#applyDirty). */
+	#tmp = new Uint8Array(PAGE);
 	#node: KwNode;
 	#core: number;
 	#u8: Uint8Array;
 	#dv: DataView;
 	#i64: BigInt64Array;
 	#i32: Int32Array;
+	#u32: Uint32Array;
+	/** #pte()'s and #mapped()'s other results. */
+	#pteLo = 0;
+	#perm = 0;
 	#held = new Map<number, Held>();
 	#heldPgd = -1n;
 	/** The running mm's generation (asm/kwcpu.h); its pages are #held. */
@@ -218,10 +172,12 @@ export class RemoteCpu {
 		this.#dv = new DataView(memory.buffer);
 		this.#i64 = new BigInt64Array(memory.buffer);
 		this.#i32 = new Int32Array(memory.buffer);
+		this.#u32 = new Uint32Array(memory.buffer);
 		this.#prefetch = Math.max(1, opts.prefetch ?? 16);
-		this.#maxHeld = opts.maxHeld ?? 16384;
+		this.#maxHeld = opts.maxHeld ?? 65536;
 		this.#quantumNs = BigInt(Math.round((opts.quantumMs ?? 20) * 1e6));
 		this.#log = opts.log ?? ((m) => console.error(m));
+		this.#mirror = opts.mirror;
 	}
 
 	/** wasm_remote_cpu(log): where the kernel logs what the node must see. */
@@ -248,7 +204,7 @@ export class RemoteCpu {
 		const r = new DataView(f.buffer, f.byteOffset, f.byteLength);
 		const n = r.getUint32(o, true);
 		o += 4;
-		const tmp = new Uint8Array(PAGE);
+		const tmp = this.#tmp;
 		for (let i = 0; i < n; i++) {
 			const va = Number(r.getBigUint64(o, true));
 			o += 8;
@@ -264,58 +220,84 @@ export class RemoteCpu {
 			this.#u8.set(tmp, h.pfn * PAGE);
 			h.copy.set(tmp);
 			const s = this.#slot(pgd, va);
-			if (s >= 0 && Number((this.#pteAt(s) >> 10n) & PPN_MASK) === h.pfn) Atomics.or(this.#i64, s / 8, PTE_A | PTE_D);
+			if (s >= 0 && this.#pte(s) === h.pfn) Atomics.or(this.#i64, s / 8, PTE_A | PTE_D);
 		}
 		this.stats.dirty += n;
 		return o;
 	}
 
-	/** The leaf PTE's linear address for `va` under `pgd`, or -1. */
+	/**
+	 * The leaf PTE's linear address for `va` under `pgd`, or -1. In numbers,
+	 * not BigInts (a BigInt operation allocates): addresses stay below 2^53.
+	 */
 	#slot(pgd: bigint, va: number): number {
 		let table = Number(pgd);
-		const v = BigInt(va);
+		const u32 = this.#u32;
 		for (let level = 3; level > 0; level--) {
-			const idx = Number((v >> BigInt(12 + 9 * level)) & 511n);
-			const e = this.#i64[(table + idx * 8) / 8]!;
-			if (!(e & PTE_V) || e & (PTE_R | PTE_W | PTE_X)) return -1;
-			table = Number(((e >> 10n) & PPN_MASK) << 12n);
+			const at = (table + (Math.floor(va / 2 ** (12 + 9 * level)) & 511) * 8) / 4;
+			const lo = u32[at]!;
+			if (!(lo & PTE_V32) || lo & (PTE_R32 | PTE_W32 | PTE_X32)) return -1;
+			table = ((lo >>> 10) + (u32[at + 1]! & 0x3fffff) * 2 ** 22) * PAGE;
 		}
-		return table + Number((v >> 12n) & 511n) * 8;
+		return table + (Math.floor(va / PAGE) & 511) * 8;
 	}
 
-	#pteAt(slot: number): bigint {
-		return Atomics.load(this.#i64, slot / 8);
+	/** The leaf PTE at `slot`, read as one: its frame number; its low word (the flags) in #pteLo. */
+	#pte(slot: number): number {
+		const i = slot / 4;
+		// The high word again: a PTE written between the two reads is read again.
+		let hi = Atomics.load(this.#i32, i + 1);
+		for (;;) {
+			this.#pteLo = Atomics.load(this.#i32, i);
+			const again = Atomics.load(this.#i32, i + 1);
+			if (again === hi) break;
+			hi = again;
+		}
+		return (this.#pteLo >>> 10) + (hi & 0x3fffff) * 2 ** 22;
 	}
 
 	/**
-	 * Mapped for user mode: [pfn, perm, slot] (the permission the node may
-	 * use). `touch` (a page sent) sets A, as the access a CPU makes; a check
-	 * must not, or reclaim never finds an old page (it clears A to age them).
+	 * Mapped for user mode: its frame number, else -1; the permission the node
+	 * may use in #perm. `touch` (a page sent) sets A, as the access a CPU
+	 * makes; a check must not, or reclaim never finds an old page (it clears A
+	 * to age them).
 	 */
-	#mapped(pgd: bigint, va: number, touch = false): [number, number, number] | null {
+	#mapped(pgd: bigint, va: number, touch = false): number {
 		const s = this.#slot(pgd, va);
-		if (s < 0) return null;
-		let e = this.#pteAt(s);
-		if ((e & (PTE_V | PTE_U)) !== (PTE_V | PTE_U)) return null;
-		if (touch && !(e & PTE_A)) e = Atomics.or(this.#i64, s / 8, PTE_A) | PTE_A;
+		if (s < 0) return -1;
+		let pfn = this.#pte(s);
+		let e = this.#pteLo;
+		if ((e & (PTE_V32 | PTE_U32)) !== (PTE_V32 | PTE_U32)) return -1;
+		if (touch && !(e & PTE_A32)) {
+			const was = Atomics.or(this.#i64, s / 8, PTE_A);
+			pfn = Number((was >> 10n) & PPN_MASK);
+			e = Number(was & 0xffffffffn) | PTE_A32;
+		}
 		let perm = 0;
-		if (e & PTE_R) perm |= PERM_R;
-		if (e & PTE_W && e & PTE_D) perm |= PERM_W | PERM_R;
-		if (e & PTE_X) perm |= PERM_X;
-		return [Number((e >> 10n) & PPN_MASK), perm, s];
+		if (e & PTE_R32) perm |= PERM_R;
+		if (e & PTE_W32 && e & PTE_D32) perm |= PERM_W | PERM_R;
+		if (e & PTE_X32) perm |= PERM_X;
+		this.#perm = perm;
+		return pfn;
 	}
 
-	#addPage(f: Frame, pgd: bigint, va: number): boolean {
-		const m = this.#mapped(pgd, va, true);
-		if (!m) return false;
-		const [pfn, perm] = m;
+	#addPage(f: FrameBuilder, pgd: bigint, va: number): boolean {
+		const pfn = this.#mapped(pgd, va, true);
+		if (pfn < 0) return false;
+		const perm = this.#perm;
 		const src = this.#u8.subarray(pfn * PAGE, pfn * PAGE + PAGE);
-		const copy = new Uint8Array(src);
+		// A page sent again keeps its copy's buffer.
+		let h = this.#held.get(va);
+		if (h) {
+			h.copy.set(src);
+			h.pfn = pfn;
+			h.perm = perm;
+			this.#held.delete(va); // re-insert: Map order is the eviction order
+		} else h = { pfn, perm, copy: new Uint8Array(src) };
+		this.#held.set(va, h);
 		f.u64(va);
 		f.u8(perm);
-		f.page(copy);
-		this.#held.delete(va); // re-insert: Map order is the eviction order
-		this.#held.set(va, { pfn, perm, copy });
+		f.page(h.copy);
 		this.stats.pagesSent++;
 		return true;
 	}
@@ -340,13 +322,14 @@ export class RemoteCpu {
 		}
 		const tStart = performance.now();
 		const pgd = dv.getBigUint64(cpu + CPU_PGD, true);
-		const f = new Frame();
+		const f = this.#f;
+		f.n = 0;
 		f.u8(T_RUN);
 		f.u8(0);
 		f.u16(this.#core);
-		f.u64(pgd);
+		f.u64big(pgd);
 		const quantumAt = f.n;
-		f.u64(this.#quantumNs);
+		f.u64big(this.#quantumNs);
 		// The kernel's log: flushes, written pages, and which mm runs (a
 		// switch names it by its generation, which a page table's address is
 		// not: a new mm may get a dead one's page table and frames).
@@ -382,7 +365,7 @@ export class RemoteCpu {
 		if (!L) gen = pgd; // no log: the page table it is
 		const mine = byGen.get(gen) ?? { all: false, written: new Set<number>(), ranges: [] };
 		byGen.delete(gen);
-		let all = mine.all;
+		const all = mine.all;
 		const written = mine.written;
 		const ranges = mine.ranges;
 		// Pages the kernel wrote through ptrace or /proc/PID/mem, on any CPU.
@@ -448,7 +431,7 @@ export class RemoteCpu {
 				this.#log(`[host] remote CPU (kwnode core ${this.#core}): a process runs on it and on other CPUs at once; its memory is kept consistent at run boundaries only: atomic operations and locks across those CPUs are not reliable (node/README.md)`);
 			}
 		}
-		if (shared) new DataView(f.b.buffer).setBigUint64(quantumAt, SHARED_QUANTUM_NS < this.#quantumNs ? SHARED_QUANTUM_NS : this.#quantumNs, true);
+		if (shared) f.dv.setBigUint64(quantumAt, SHARED_QUANTUM_NS < this.#quantumNs ? SHARED_QUANTUM_NS : this.#quantumNs, true);
 		f.u32((drop ? RUN_DROP : 0) | (shared ? 0 : RUN_LAZY));
 		f.bytes(this.#u8.subarray(regs, regs + REGS_SIZE));
 		// What changed since the last RUN, as invalidations and pages: from the
@@ -456,9 +439,8 @@ export class RemoteCpu {
 		const inval: number[] = [];
 		const resend: number[] = [];
 		const check = (va: number, h: Held, bytes: boolean) => {
-			const m = this.#mapped(pgd, va);
-			if (!m || m[0] !== h.pfn) inval.push(va);
-			else if (m[1] !== h.perm || (bytes && !sameBytes(this.#u8, h.pfn * PAGE, h.copy))) resend.push(va);
+			if (this.#mapped(pgd, va) !== h.pfn) inval.push(va);
+			else if (this.#perm !== h.perm || (bytes && !sameBytes(this.#i32, h.pfn * PAGE, h.copy))) resend.push(va);
 		};
 		if (overflow) {
 			this.stats.scans++;
@@ -515,7 +497,7 @@ export class RemoteCpu {
 			for (let va = first; va < first + span; va += PAGE)
 				if (va !== fva && !this.#held.has(va) && this.#addPage(f, pgd, va)) n++;
 		}
-		new DataView(f.b.buffer).setUint32(nAt, n, true);
+		f.dv.setUint32(nAt, n, true);
 
 		// Send, and pass an IPI on as INTERRUPT while the node runs.
 		const t0 = performance.now();
@@ -536,7 +518,7 @@ export class RemoteCpu {
 		};
 		let ev: Uint8Array;
 		try {
-			const reply = this.#node.run(f.done(), (d) => this.#applyDirty(d, 4, pgd));
+			const reply = this.#node.run(f.view(), (d) => this.#applyDirty(d, 4, pgd));
 			void watch();
 			ev = await reply;
 		} catch (e) {
@@ -564,8 +546,13 @@ export class RemoteCpu {
 		o += REGS_SIZE;
 		this.#applyDirty(ev, o, pgd);
 		// A tick leaves the node's writes there (lazy); any other event brought them.
-		this.#nodeDirty = kind === 0;
-		if (kind === 0) this.stats.ticks++;
+		this.#nodeDirty = kind === EV_BUDGET;
+		if (kind === EV_BUDGET) this.stats.ticks++;
+		else if (kind === EV_SYSCALL) this.stats.syscalls++;
+		else if (kind === EV_FAULT) this.stats.faults++;
+		else if (kind === EV_INTERRUPT) this.stats.interrupted++;
+		else this.stats.otherEvents++;
+		if (this.#mirror) for (let i = 0; i < STAT_KEYS.length; i++) this.#mirror[i] = this.stats[STAT_KEYS[i]!];
 		if (this.#statsAt >= 0 && performance.now() - this.#statsAt > 2000) {
 			this.#statsAt = performance.now();
 			this.#log(`[host] remote CPU core ${this.#core}: ${JSON.stringify({ ...this.stats, waitMs: Math.round(this.stats.waitMs), localMs: Math.round(this.stats.localMs), held: this.#held.size })}`);
@@ -584,10 +571,9 @@ export class RemoteCpu {
 	}
 }
 
-function sameBytes(mem: Uint8Array, at: number, copy: Uint8Array): boolean {
-	// 8 bytes at a time where both are aligned (frames are).
-	const a = new BigUint64Array(mem.buffer, mem.byteOffset + at, PAGE / 8);
-	const b = new BigUint64Array(copy.buffer, copy.byteOffset, PAGE / 8);
-	for (let i = 0; i < PAGE / 8; i++) if (a[i] !== b[i]) return false;
+function sameBytes(mem: Int32Array, at: number, copy: Uint8Array): boolean {
+	// 4 bytes at a time (frames and copies are aligned); Int32 elements, unlike BigInt64 ones, do not allocate.
+	const b = new Int32Array(copy.buffer, copy.byteOffset, PAGE / 4);
+	for (let i = 0, m = at / 4; i < PAGE / 4; i++) if (mem[m + i] !== b[i]) return false;
 	return true;
 }

@@ -79,6 +79,8 @@
     "test:bluetooth": "node --test test/bluetooth-host.test.ts test/bluetooth.test.ts",
     "test:usb-host": "node --test test/usb-host.test.ts",
     "test:usb": "node --test test/usb-host.test.ts test/usb.test.ts",
+    "test:kwnode": "node --test test/kwnode-sdk.test.ts test/kwnode-live.test.ts",
+    "test:head": "node --test 'node/head/test/*.test.ts'",
     "unkernel": "node js/cli.ts",
     "dev": "pnpm -C web dev",
     "build:web": "pnpm -C web build",

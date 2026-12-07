@@ -34,7 +34,7 @@ import type { FetchDistroProgress } from "./node/distro-fetch.ts";
 nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
-	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
+	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatNodeReport, formatProfile, frameToPpm, isCheckout,
 	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
@@ -56,7 +56,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
-       [--node ws://HOST:PORT/#token=SECRET]... [--node-cores N]
+       [--node ws://HOST:PORT/#token=SECRET]... [--node-cores N] [--node-stats] [--head ws://HOST:PORT/#token=SECRET]
        [--restore FILE]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -244,7 +244,17 @@ after the --cpus local ones and the earlier nodes' (all it offers, or
 --node-cores N from each; 0: none), and its memory as swap; they boot
 isolated, so taskset -c CPU or numactl puts work there. The guest's
 Vulkan (and GL, if offered) runs on the first node with each renderer. It
-needs vsock; remote CPUs need a kernel with KW_REMOTE_CPUS.
+needs vsock; remote CPUs need a kernel with KW_REMOTE_CPUS. --node-stats
+prints at exit what crossed to each node: frames and bytes each way by type
+and by GPU stream, each remote CPU's RUN round trip (preparing it here,
+executing on the node, the network and the node's own work) and the events
+that ended its RUNs, and the swap's bytes before and after packing.
+
+--head URL uses a kwhead (node/head/README.md), the machine's control plane:
+the nodes it keeps that are up are used as --node ones, and the guest's kwrun
+goes through it, so a program can outlive the guest: kwrun --detach CMD
+prints its id, kwrun --ps lists the head's programs, kwrun --attach ID shows
+one's output and ends with its status.
 
 --forward HOSTPORT:GUESTPORT listens on the host's 127.0.0.1:HOSTPORT and
 connects each connection to the guest's 127.0.0.1:GUESTPORT (repeatable), e.g.
@@ -402,7 +412,7 @@ try {
 	let bytes: Uint8Array = readFileSync(kernelPath);
 	// --cpus N with a bundle that carries an SMP patch (kernel/tools/bundle.mjs --smp): boot the SMP kernel it makes.
 	// So does --node: a kwnode's cores are CPUs of the SMP kernel.
-	if (smpCpus > 1 || (args.includes("--node") && opt("node-cores") !== "0")) {
+	if (smpCpus > 1 || ((args.includes("--node") || args.includes("--head")) && opt("node-cores") !== "0")) {
 		const tp = performance.now();
 		const smp = await smpKernelFromBundle(bytes);
 		if (smp) {
@@ -639,13 +649,29 @@ for (const [i, a] of args.entries()) {
 	}
 	forwards.push({ host, guest });
 }
-// --node URL (repeatable): kwnodes (js/core/kwnode.ts).
+// --node URL (repeatable): kwnodes (js/core/kwnode.ts). A bad URL is not echoed whole: it may hold a token.
+const withoutToken = (u: string) => JSON.stringify(u.replace(/#.*$/, "#..."));
 const nodes = args.flatMap((a, i) => (a === "--node" ? [args[i + 1] ?? ""] : []));
 for (const n of nodes) {
 	if (!/^wss?:\/\//.test(n)) {
-		process.stderr.write(`[host] --node ws://HOST:PORT/#token=SECRET, not ${JSON.stringify(n)}\n`);
+		process.stderr.write(`[host] --node ws://HOST:PORT/#token=SECRET, not ${withoutToken(n)}\n`);
 		process.exit(1);
 	}
+}
+const nodeCores = opt("node-cores");
+if (nodeCores !== undefined && !/^\d+$/.test(nodeCores)) {
+	process.stderr.write(`[host] --node-cores N (0 or more), not ${JSON.stringify(nodeCores)}\n`);
+	process.exit(1);
+}
+// --head URL: a kwhead (node/head/README.md), its nodes and kwrun through it.
+const head = opt("head");
+if (head !== undefined && !/^wss?:\/\//.test(head)) {
+	process.stderr.write(`[host] --head ws://HOST:PORT/#token=SECRET, not ${withoutToken(head)}\n`);
+	process.exit(1);
+}
+if (head !== undefined && flag("no-vsock")) {
+	process.stderr.write("[host] --head needs vsock (kwrun is a host command); drop --no-vsock\n");
+	process.exit(1);
 }
 if (nodes.length && flag("no-vsock")) {
 	process.stderr.write("[host] --node needs vsock (the guest's GPU streams run over it); drop --no-vsock\n");
@@ -737,7 +763,9 @@ try {
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
 		mounts,
 		nodes,
-		nodeCores: opt("node-cores") === undefined ? undefined : Number(opt("node-cores")),
+		head,
+		nodeCores: nodeCores === undefined ? undefined : Number(nodeCores),
+		nodeStats: flag("node-stats"),
 		restore,
 		distro,
 		profile,
@@ -901,12 +929,22 @@ function printKwemuStats(k: KwemuStats): void {
 		`insns/block=${(w(5) / Math.max(w(4), 1)).toFixed(2)} single_steps=${w(6)} walks r/w/x=${w(7)}/${w(8)}/${w(9)} generic=${w(10)}\n`);
 }
 
-// --profile: the report (a round trip in worker mode), its JSON file and table, then finish().
+// --node-stats: the nodes' report; --profile: the report (a round trip in worker mode), its JSON file and table, then finish().
 let finishing = false;
 function finish(res: ExitResult): void {
-	if (!profileFile) return finishNow(res);
+	const nodeStats = flag("node-stats") && vm.nodeStats;
+	if (!profileFile && !nodeStats) return finishNow(res);
 	if (finishing) return;
 	finishing = true;
+	void (nodeStats ? nodeStats() : Promise.resolve(undefined)).then((r) => {
+		if (r) process.stderr.write(`${formatNodeReport(r)}\n`);
+	}, (e) => process.stderr.write(`[host] node stats: ${(e as Error)?.message ?? e}\n`)).then(() => {
+		if (!profileFile) return finishNow(res);
+		profileThenFinish(res);
+	});
+}
+
+function profileThenFinish(res: ExitResult): void {
 	void Promise.race([vm.profile(), new Promise<undefined>((r) => setTimeout(r, 5000))]).then(async (report) => {
 		if (report && profileRoot) {
 			const top = path.resolve(profileRoot);
@@ -917,7 +955,7 @@ function finish(res: ExitResult): void {
 		}
 		if (!report) process.stderr.write("[host] profile: no report\n");
 		else {
-			writeFileSync(profileFile, `${JSON.stringify(report, null, 1)}\n`);
+			writeFileSync(profileFile!, `${JSON.stringify(report, null, 1)}\n`);
 			process.stderr.write(`${formatProfile(report)}\n[host] profile: ${profileFile} (${report.rows.length} rows)\n`);
 		}
 		finishNow(res);

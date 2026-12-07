@@ -34,6 +34,8 @@ import { CowDisk, type BlockDevice } from "./block.ts";
 import { OpfsDisk } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
 import { RemoteTunnel } from "./net-tunnel.ts";
+import { NetStack } from "./net.ts";
+import { NetServiceWorker } from "./net-services.ts";
 import type { DisplayMode, DisplaySize } from "./display.ts";
 import type { SoundChunk, SoundSink, SoundSource } from "./sound.ts";
 import { SoundRingWriter } from "./sound-ring.ts";
@@ -260,6 +262,8 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		start: () => post({ t: "gpu-start" }),
 		reset: () => post({ t: "gpu-reset" }),
 	};
+	// The owner's TCP services at 10.0.2.4 (net-services.ts).
+	const netServices = new NetServiceWorker(post);
 
 	// Console output in one message per burst (the kernel writes in small pieces).
 	let pending: Uint8Array[] = [];
@@ -745,6 +749,10 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			break;
 		case "tunnel-config":
 			tunnel?.configure(msg.config);
+			break;
+		case "net-serve":
+		case "net-event":
+			netServices.receive(instance?.net instanceof NetStack ? instance.net : undefined, msg);
 			break;
 		case "serial":
 			if (instance) for (const m of msg.ops) instance.kernel.serial.receive(m);

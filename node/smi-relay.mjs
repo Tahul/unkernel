@@ -16,6 +16,7 @@
 
 import { spawn, execFileSync } from "node:child_process";
 import net from "node:net";
+import { constants } from "node:os";
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => {
@@ -126,6 +127,6 @@ net.createServer((sock) => {
 			sock.write(frame(2, Buffer.from(`nvidia-smi: ${e.message}\n`)));
 			finish(127);
 		});
-		child.on("close", (code, signal) => finish(code ?? (signal ? 128 + 15 : 1)));
+		child.on("close", (code, signal) => finish(code ?? (signal ? 128 + (constants.signals[signal] ?? 15) : 1)));
 	});
 }).listen(port, "127.0.0.1", () => console.error(`smi-relay: listening on tcp:127.0.0.1:${port} (${bin} as ${user})`));

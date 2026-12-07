@@ -25,7 +25,7 @@ import { DirectBlocks, type DirectDisk, type DirectReader, type DirectReadSpec }
 import { ConsoleRing, type ConsoleBatch, type ConsoleFull } from "./console-ring.ts";
 import { JitHost } from "./jit.ts";
 import { KwNode } from "./kwnode.ts";
-import { RemoteCpu } from "./kwnode-cpu.ts";
+import { REMOTE_CPU_STATS, RemoteCpu } from "./kwnode/cpu.ts";
 import { ERRNO, STACK_DROPPED, dropStack, never, stackDropped, yieldToEventLoop } from "./wasi.ts";
 import { errorText } from "./output.ts";
 
@@ -121,10 +121,12 @@ export interface CpuInit {
 	/** Where this CPU counts those reads (DIRECT_COUNTER_WORDS on a SharedArrayBuffer), for CPU 0's stats. */
 	blockCounters?: Float64Array;
 	/**
-	 * A remote CPU (kwnode-cpu.ts): its user code runs on core `core` of the
+	 * A remote CPU (kwnode/cpu.ts): its user code runs on core `core` of the
 	 * kwnode at `url`, which this thread joins on the lease CPU 0's host holds.
+	 * `stats` (on a SharedArrayBuffer, for CPU 0's stats()): its RemoteCpu's
+	 * stats (REMOTE_CPU_STATS), then its connection's traffic (KWNODE_COUNTERS).
 	 */
-	remote?: { url: string; lease: { id: number; key: bigint }; core: number; quantumMs: number };
+	remote?: { url: string; lease: { id: number; key: bigint }; core: number; quantumMs: number; stats: Float64Array };
 }
 
 /** What the platform's CPU entry adds (Node: cpu-entry.ts). */
@@ -338,10 +340,12 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 	let remote: RemoteCpu | undefined;
 	if (init.remote) {
 		try {
-			const node = await KwNode.connect(init.remote.url, { client: `unkernel CPU ${cpu}` });
+			const stats = init.remote.stats;
+			const node = await KwNode.connect(init.remote.url, { client: `unkernel CPU ${cpu}`, counters: stats.subarray(REMOTE_CPU_STATS) });
 			await node.join(init.remote.lease, init.remote.core);
 			remote = new RemoteCpu(memory, node, init.remote.core, {
 				quantumMs: init.remote.quantumMs,
+				mirror: stats.subarray(0, REMOTE_CPU_STATS),
 				log: (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` }),
 			});
 		} catch (e) {

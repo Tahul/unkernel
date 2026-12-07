@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+"""kwapp: run a program on this machine's GPU in a headless X server and
+stream its screen, encoded by NVENC, on stdout (node/README.md, Native GPU
+apps, documents the framing and the input lines it reads on stdin).
+
+usage: kwapp [--size WxH] [--fps N] [--codec h264|hevc] [--bitrate MBIT] [--] CMD [ARGS...]
+"""
+
+import argparse
+import base64
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+from Xlib import X, XK, display, error
+from Xlib.ext import xtest
+
+CONFIG, FRAME, PONG = 1, 2, 3
+
+out = sys.stdout.buffer
+out_lock = threading.Lock()
+
+
+def send(kind, payload):
+    with out_lock:
+        out.write(struct.pack("<IB", len(payload) + 1, kind) + payload)
+        out.flush()
+
+
+def now_ms():
+    return time.time() * 1000
+
+
+def start_x(w, h):
+    """Xvfb on a free display, reachable only through its socket in this sandbox's private /tmp
+    (Xvfb makes its directory only as root). Requests up to 127 MiB: a client's frame in one
+    PutImage (NVIDIA's Vulkan WSI splits a present at the limit, 4 MiB by default), which the grab,
+    one request too, never sees half done."""
+    os.makedirs("/tmp/.X11-unix", exist_ok=True)
+    os.chmod("/tmp/.X11-unix", 0o1777)
+    r, wfd = os.pipe()
+    x = subprocess.Popen(["Xvfb", "-displayfd", str(wfd), "-screen", "0", f"{w}x{h}x24", "-maxbigreqsize", "127",
+                          "-listen", "unix", "-nolisten", "local", "-nolisten", "tcp", "-nocursor"],
+                         pass_fds=(wfd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(wfd)
+    n = b""
+    while not n.endswith(b"\n"):
+        b = os.read(r, 16)
+        if not b:
+            sys.exit("kwapp: Xvfb did not start")
+        n += b
+    os.close(r)
+    return x, ":" + n.decode().strip()
+
+
+def codec_string(codec, cfg):
+    """WebCodecs' codec string from the decoder configuration record (avcC, hvcC)."""
+    if codec == "h264":
+        return "avc1.%02x%02x%02x" % (cfg[1], cfg[2], cfg[3])
+    space = "" if cfg[1] >> 6 == 0 else "ABC"[(cfg[1] >> 6) - 1]
+    compat = int("{:032b}".format(int.from_bytes(cfg[2:6], "big"))[::-1], 2)
+    cons = cfg[6:12].rstrip(b"\0")
+    return "hvc1.%s%d.%x.%s%d%s" % (space, cfg[1] & 31, compat, "H" if cfg[1] >> 5 & 1 else "L", cfg[12],
+                                    "".join(".%x" % b for b in cons))
+
+
+def read_exact(f, n):
+    b = f.read(n)
+    if len(b) < n:
+        raise EOFError
+    return b
+
+
+def stream(enc, codec, w, h, fps, title):
+    """FLV video tags from ffmpeg to CONFIG and FRAME records."""
+    f = enc.stdout
+    read_exact(f, 13)  # the header and the first PreviousTagSize
+    configured = False
+    while True:
+        head = read_exact(f, 11)
+        size = int.from_bytes(head[1:4], "big")
+        body = read_exact(f, size)
+        read_exact(f, 4)
+        if head[0] != 9 or size < 5:
+            continue
+        if body[0] & 0x80:  # enhanced FLV (HEVC): FourCC, then the packet
+            key, ptype, data = (body[0] >> 4 & 7) == 1, body[0] & 15, body[5:]
+            if ptype == 1:
+                data = data[3:]
+            elif ptype != 3 and ptype != 0:
+                continue
+            ptype = 0 if ptype == 0 else 1
+        else:
+            key, ptype, data = body[0] >> 4 == 1, body[1], body[5:]
+        if ptype == 0:
+            send(CONFIG, json.dumps({"codec": codec_string(codec, data), "width": w, "height": h, "fps": fps,
+                                     "title": title, "description": base64.b64encode(data).decode()}).encode())
+            configured = True
+        elif ptype == 1 and configured:
+            send(FRAME, struct.pack("<Bd", 1 if key else 0, now_ms()) + data)
+
+
+class Input:
+    """Input lines on stdin into the X server (XTEST): `m X Y` moves the pointer,
+    `b BUTTON 1|0` presses or releases a button (4 and 5 scroll), `k KEYSYM 1|0`
+    a key by its X keysym name, `p T` asks for a PONG record with T."""
+
+    def __init__(self, name):
+        self.d = display.Display(name)
+        self.root = self.d.screen().root
+
+    def line(self, words):
+        c = words[0]
+        if c == "p":
+            send(PONG, struct.pack("<dd", float(words[1]), now_ms()))
+            return
+        if c == "m":
+            xtest.fake_input(self.d, X.MotionNotify, root=self.root, x=int(words[1]), y=int(words[2]))
+        elif c == "b":
+            xtest.fake_input(self.d, X.ButtonPress if words[2] == "1" else X.ButtonRelease, int(words[1]))
+        elif c == "k":
+            code = self.d.keysym_to_keycode(XK.string_to_keysym(words[1]))
+            if not code:
+                return
+            xtest.fake_input(self.d, X.KeyPress if words[2] == "1" else X.KeyRelease, code)
+        self.d.flush()
+
+    def run(self, on_eof):
+        for raw in sys.stdin.buffer:
+            words = raw.decode(errors="replace").split()
+            if words:
+                try:
+                    self.line(words)
+                except (ValueError, IndexError):
+                    print(f"kwapp: bad input line {raw!r}", file=sys.stderr)
+                except error.ConnectionClosedError:
+                    break  # the X server went: kwapp is stopping
+        on_eof()
+
+
+def place(name, w, h):
+    """No window manager: each top-level window the program maps fills the screen and has the keyboard."""
+    d = display.Display(name)
+    d.screen().root.change_attributes(event_mask=X.SubstructureNotifyMask)
+    d.sync()  # watching before the program starts
+
+    def run():
+        try:
+            while True:
+                e = d.next_event()
+                if e.type == X.MapNotify and not e.override:
+                    e.window.configure(x=0, y=0, width=w, height=h)
+                    e.window.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+                    d.flush()
+        except error.ConnectionClosedError:
+            pass  # the X server went: kwapp is stopping
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def reap(p, secs=5):
+    """p's exit status once it ended: SIGKILL if it outlives SIGTERM by `secs`."""
+    try:
+        return p.wait(secs)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return p.wait()
+
+
+def main():
+    p = argparse.ArgumentParser(prog="kwapp", description=__doc__.split("\n\n")[0])
+    p.add_argument("--size", default="1920x1080")
+    p.add_argument("--fps", type=int, default=120)
+    p.add_argument("--codec", choices=("h264", "hevc"), default="h264")
+    p.add_argument("--bitrate", type=float, default=30, help="Mbit/s at most")
+    p.add_argument("cmd", nargs=argparse.REMAINDER)
+    a = p.parse_args()
+    cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if not cmd:
+        p.error("no program")
+    w, h = (int(v) for v in a.size.split("x"))
+    xs, name = start_x(w, h)
+    place(name, w, h)
+    env = dict(os.environ, DISPLAY=name)
+    # GL on the GPU: VirtualGL's faker renders GLX on an EGL device (Xvfb's own GLX is Mesa's, in software)
+    # and draws the result in the window, as vglrun -d egl (in /opt, which the sandbox does not have) does;
+    # Vulkan presents to Xvfb itself.
+    app_env = dict(env, LD_PRELOAD="libdlfaker.so:libvglfaker.so", VGL_DISPLAY="egl") \
+        if os.path.exists("/usr/lib/libvglfaker.so") else env
+    try:
+        app = subprocess.Popen(cmd, env=app_env, stdin=subprocess.DEVNULL, stdout=sys.stderr.fileno())
+    except OSError as e:
+        xs.kill()
+        sys.exit(f"kwapp: {cmd[0]}: {e.strerror}")
+    rate = int(a.bitrate * 1e6)
+    enc = subprocess.Popen([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-f", "x11grab", "-draw_mouse", "0", "-framerate", str(a.fps),
+        # Frame times of the rate (else NVENC's rate control assumes 30 a second): x11grab paces the grabs.
+        "-r", str(a.fps), "-video_size", f"{w}x{h}", "-i", name,
+        "-fps_mode", "passthrough",
+        "-c:v", f"{a.codec}_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-bf", "0",
+        # At most the bitrate, less for simple pictures (CBR pads them), and a buffer of two frames.
+        "-rc", "vbr", "-b:v", str(rate), "-maxrate", str(rate), "-bufsize", str(rate * 2 // a.fps),
+        # One key frame, then intra refresh: no key frame's burst (the stream is TCP: nothing is lost).
+        "-g", str(a.fps * 3600), "-intra-refresh", "1",
+        "-flush_packets", "1", "-f", "flv", "pipe:1"], stdout=subprocess.PIPE, env=env)
+
+    def stop(*_):
+        for c in (app, enc, xs):
+            if c.poll() is None:
+                c.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    inp = Input(name)
+    threading.Thread(target=inp.run, args=(stop,), daemon=True).start()
+    threading.Thread(target=lambda: (app.wait(), stop()), daemon=True).start()
+    try:
+        stream(enc, a.codec, w, h, a.fps, os.path.basename(cmd[0]))
+    except (EOFError, BrokenPipeError):
+        pass
+    stop()
+    code = reap(app)
+    reap(enc)
+    reap(xs)
+    # Not sys.exit(): the input thread may be blocked reading stdin.
+    os._exit(128 - code if code < 0 else code)
+
+
+if __name__ == "__main__":
+    main()

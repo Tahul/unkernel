@@ -80,7 +80,10 @@ The API differs from 0.13-0.15. Examples of all of these are in
 
 ## Pinned downloads
 
-The kernel base commit and the LLVM tag and commit are in build.sh, and
+The Wasmtime C API v51.0.1 (`wasmtime-v51.0.1-x86_64-linux-c-api.tar.xz`
+from bytecodealliance/wasmtime's releases), unpacked in `vendor/toolchain/`
+by hand, for `zig build -Dwasmtime=DIR` (kwemu-wasmtime and kwnode's
+Wasmtime executor). The kernel base commit and the LLVM tag and commit are in build.sh, and
 so is the SHA-256 sum for Binaryen 133; the guest's (the Alpine 3.24.4 aarch64
 minirootfs, Debian, busybox-static, erofs-utils, lz4, zstd) in
 `guest/**/pins.sh` (erofs-utils is patched: `guest/tools/erofs-utils-patches/`,

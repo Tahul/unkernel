@@ -13,8 +13,11 @@ One TCP connection per client: either a WebSocket (browsers and the SDK;
 one binary message per frame) or raw (the harness: the 4 bytes `KWN1`,
 then each frame as `u32 length, frame`). kwnode tells them apart by the
 first bytes (`GET ` or `KWN1`). A browser's WebSocket is refused unless its
-`Origin` is in `allow_origins`; Node's sends none. Frames are at most
-8 MiB. Every integer is little-endian.
+`Origin` is in `allow_origins`; Node's sends none. The node joins a
+message's fragments and answers WebSocket pings. Frames are at most
+8 MiB. Every integer is little-endian. A client that has not sent its
+HELLO 10 s after it connected is disconnected; a node takes at most 1024
+connections at once (it closes more at once).
 
 Each frame starts with a header: `u8 type, u8 0, u16 channel`. Channel 0
 is the control channel; channels 0 to 31 are cores (RUN, EVENT, INTERRUPT);
@@ -22,7 +25,9 @@ channels from 0x100 are GPU streams. Strings are `u16 length, bytes`.
 
 `KWNODE_NET="rtt=40ms,jitter=5ms,bw=50mbit"` on either side delays what
 that side sends by half the round trip (plus jitter) and by its size over
-the bandwidth: tests on loopback see an internet link's costs.
+the bandwidth: tests on loopback see an internet link's costs. As on a
+link, frames sent back to back are in flight together, in order, and the
+sender is not held while they are.
 
 ## Handshake and lease
 
@@ -36,9 +41,15 @@ the bandwidth: tests on loopback see an internet link's costs.
 | 0x09 | JOINED | node | `u16 core` |
 | 0x05 | ERROR | node | `u16 code, str message` |
 | 0x06 / 0x07 | PING / PONG | both | any bytes, echoed |
+| 0x40 | STATS | client | none (Statistics, below) |
+| 0x41 | STATS_REPLY | node | `u32 length, JSON` (UTF-8) |
 
 OFFER flags: bit 0 Vulkan renderer, bit 1 vtest (GL) renderer, bit 2 the
-native kwemu executor, bit 3 the Wasmtime executor, bit 4 nvidia-smi. ERROR codes: 1 version,
+native kwemu executor, bit 3 the Wasmtime executor, bit 4 nvidia-smi, bit 5
+encoded Vulkan frames, bit 6 packed swap I/O (BLK_READZ, BLK_WRITEZ), bit 7
+SERVICE streams (the names are not in the offer: a client opens one and
+sees), bit 8 EXEC streams, bit 9 EXEC programs see the GPU (README.md,
+Native GPU apps). ERROR codes: 1 version,
 2 token, 3 busy (other leases hold what was asked, or too many leases), 4 more than the node has, 5 protocol,
 6 no lease (or no such core), 7 unavailable.
 
@@ -47,8 +58,19 @@ A node holds several leases at once (one per guest), within its `cores` and
 other connections join it as one core each (JOIN with the lease's id and
 key): one connection per remote CPU, so each CPU's thread has its own (and one
 without a core for the swap disk, in the kernel's worker). The lease ends
-when the last of them closes. Of the leased memory, each core
-gets 256 MiB of page cache; the rest (`swap` in LEASED) is the swap store.
+when the connection that sent LEASE closes, whatever the others do: the
+node frees its cores, memory and swap store at once and closes the
+connections that joined it (a browser closes a busy worker's sockets only
+when it kills the worker, 2 s after a reload, when the reloaded page has
+leased again). JOIN on an ended lease is refused. Each core of a lease runs on one
+connection: the one that joined as that core, or the one that leased from
+its first RUN on it; a JOIN as a core that runs elsewhere, and a RUN on a
+core another connection runs, are refused with ERROR 6. Sockets get TCP keepalive
+(10 s idle, 5 s interval, 3 probes; 25 s send timeout): a client that
+vanishes without closing loses its session in about 25 s. Of the leased
+memory, 256 MiB per core counts as the cores' page caches and the rest
+(`swap` in LEASED) is the swap store; a core's page copies may grow to its
+share of the whole lease (committed as they are used).
 
 ## Cores: RUN and EVENT
 
@@ -114,22 +136,126 @@ On any connection of the lease, channel 0, answered in order:
 | 0x32 | BLK_WRITE | `u32 id, u64 offset, u32 length, bytes` |
 | 0x34 | BLK_DISCARD | `u32 id, u64 offset, u32 length` |
 | 0x33 | BLK_DONE | `u32 id, i32 status` (0, or -errno) |
+| 0x35 | BLK_READZ | `u32 id, u64 offset, u32 length` (answered by BLK_DATAZ) |
+| 0x36 | BLK_DATAZ | `u32 id, i32 status, packed` |
+| 0x37 | BLK_WRITEZ | `u32 id, u64 offset, u32 length, packed` (answered by BLK_DONE) |
 
-Pages never written read as zeros. The store lives in the node's memory:
-it ends with the lease.
+With OFFER bit 6 a client may send page-aligned reads and writes packed:
+`packed` is a bitmap of the non-zero pages of the range (bit i of byte i/8
+is page i), a codec byte (0 stored, 1 deflate-raw, RFC 1951), then those
+pages in order, stored or as one deflate-raw stream. A zero page costs one
+bit; a sender stores pages that deflate does not shrink.
+
+Pages never written read as zeros. A read, or a packed write, longer than
+a frame holds fails with -EINVAL; a range outside the store with -EIO. The store lives in the
+node's memory: it ends with the lease.
 
 ## GPU streams
 
 | Type | Name | Body |
 | --- | --- | --- |
-| 0x20 | OPEN | `u8 kind` (1 Vulkan, 2 vtest, 3 nvidia-smi), on a new channel from 0x100 |
+| 0x20 | OPEN | `u8 kind` (1 Vulkan, 2 vtest, 3 nvidia-smi, 4 frames, 5 EXEC, 6 SERVICE: then `str name`), on a new channel from 0x100 |
 | 0x21 | OPENED | none |
 | 0x22 | DATA | bytes |
 | 0x23 | CLOSE | none: no more data in this direction (a half-close) |
 
-The node connects each stream to its renderer (`gpu_vk`, `gpu_gl`, or
-for nvidia-smi `gpu_smi`, node/smi-relay.mjs, which documents its framing:
+OPEN on a channel whose stream is still open is refused (ERROR 5); a
+connection has at most 1024 streams open (ERROR 7 beyond).
+
+The node connects each stream to its renderer (`gpu_vk`, `gpu_gl`, for
+nvidia-smi `gpu_smi` (node/smi-relay.mjs documents its framing), or for
+frames `gpu_frames` (test/vk/relay.mjs --frames-port documents its framing:
+the Vulkan renderer's external presents, encoded, which a page compositor
+decodes instead of the guest reading pixels back):
 `tcp:HOST:PORT` or `unix:PATH`) and
 passes bytes both ways: the guest's ICD speaks vk/PROTOCOL.md and its vtest
 bridge the stream dialect of gl/bridge/README.md, unaware that the
-renderer is remote. Streams need a lease.
+renderer is remote. Streams need a lease. A renderer or service that does
+not accept within 10 s is refused (ERROR 7). What the client sends and the
+renderer has not read yet waits on the node: one that leaves 64 MiB unread
+loses its stream (CLOSE; the connection goes on).
+
+## Services
+
+A SERVICE stream (OPEN kind 6, `str name`) is relayed as a GPU stream is,
+to the local service the node's `services` names (`name=tcp:HOST:PORT` or
+`name=unix:PATH`), or for `name:PORT` to PORT of a range
+(`name=tcp:HOST:LO-HI`, LO <= PORT <= HI, PORT in decimal), or for
+`name:IP:PORT` to PORT of IP in a network's range
+(`name=tcp:A.B.C.D/LEN:LO-HI`, IP a dotted IPv4 address in the
+network). A name the node does not list, or a service that does not
+accept, is refused with ERROR 7. The guest's NFS client reaches the
+shared tree this way (`nfs`, README.md, The shared tree), its Docker CLI
+the node's Docker (`docker`, `port:PORT`; README.md, Docker), and its
+TCP the nodes' containers (`net:IP:PORT`; README.md, Network).
+
+## Remote execution
+
+An EXEC stream (OPEN kind 5, with `exec = true`; else ERROR 7) runs one
+program of the node's machine. Its DATA carry, client to node, first
+`u32 length` and a JSON request. The node takes an EXEC's DATA right behind
+its OPEN (the program exists before OPENED; DATA of a refused OPEN are
+dropped), so a client sends the request with the OPEN, one round trip in
+all:
+
+```json
+{"argv": ["make", "-j8"], "env": {"PATH": "/usr/bin:/bin"}, "cwd": "/kw/home/user",
+ "tty": false, "cols": 80, "rows": 24}
+```
+
+then messages `u8 type, u32 length, payload`, in either direction, cut
+anywhere across DATA frames:
+
+| Type | Client to node | Node to client |
+| --- | --- | --- |
+| 1 | stdin bytes | stdout bytes |
+| 2 | stdin EOF (none) | stderr bytes |
+| 3 | a signal: `u8 signo` | exit: `u8 how` (0 exited, 1 killed by a signal), `u8 code or signo` |
+| 4 | resize: `u16 cols, u16 rows` | error: UTF-8 text |
+
+- `argv[0]` is looked up in the request's `PATH`. `env` is the program's
+  whole environment (and `PWD`); the sandbox's tools, which run as root,
+  see none of it. `cwd` outside `/kw` (or with `..`) is `/kw`;
+  `tty`, `cols`, `rows` are optional (false, 80, 24).
+- With `tty` the program has a pty as its controlling terminal (shown as
+  `/dev/console`): stdout carries its output, stderr nothing, stdin EOF is
+  the EOF character (^D), and ^C in stdin is SIGINT as on any terminal.
+- A signal goes to the program's process group. A program killed by a
+  signal reports `1, signo` (also when a shell inside reports it as
+  exit status 128+N).
+- The exit message comes after all the output; then CLOSE. An error
+  (a bad request, a program that cannot start, more than 64 MiB of client
+  data the program has not read) comes instead of an exit, then CLOSE.
+- The client's CLOSE, or the end of its connection, hangs the program up:
+  SIGHUP to its process group, SIGKILL 5 s later.
+
+The program runs as the node's README.md, Remote execution, describes.
+
+## Statistics
+
+STATS (channel 0, after the hello, with or without a lease) is answered
+by STATS_REPLY, whose JSON tells what the node moved since it started and
+what each lease (until it ends) moved and its cores did:
+
+```json
+{"uptime_ms": 0,
+ "total": {"RUN": {"in": 0, "in_bytes": 0, "out": 0, "out_bytes": 0}},
+ "leases": [{"id": 1, "cores": 1, "ram": 0, "sessions": 2,
+   "types": {"RUN": {"in": 0, "in_bytes": 0, "out": 0, "out_bytes": 0}},
+   "cores_stats": [{"core": 0, "runs": 0, "exec_ns": 0, "pages_in": 0,
+     "dirty_out": 0, "dirty_bytes": 0,
+     "events": {"syscall": 0, "fault": 0, "tick": 0, "interrupt": 0, "other": 0}}]}]}
+```
+
+- `total` and `types` map each frame type seen (by its name above;
+  `0xNN` for a type the node does not know) to the frames the node
+  received (`in`) and sent (`out`) and their bytes, the 4-byte header
+  included, the transport's framing not. `total` counts every connection;
+  a lease's `types` count every frame of the connections that held it,
+  from their hello on.
+- `cores_stats` lists the lease's cores that ran: RUNs, nanoseconds in
+  the RUN loop, pages installed from RUNs, written pages sent back and
+  their encoded size (address and encoding included), and EVENTs by kind
+  (`tick` is KW_EV_BUDGET; `other` illegal, breakpoint and misaligned).
+- What a connection moves after it left its lease (the answer to a RUN
+  cut short when it closes) counts in `total` only.

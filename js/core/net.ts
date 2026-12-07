@@ -16,7 +16,17 @@
 //   10.0.2.2      gateway (TCP and UDP to it go to the host's loopback
 //                 with hostLoopback)
 //   10.0.2.3      DNS server (A queries resolved by the backend)
+//   10.0.2.4      the host's services: TCP to a port served there
+//                 (NetStack.serve(); kwnode/network.ts serves a kwnode's NFS)
+//                 goes to its handler, never to the backend
+//   10.0.2.100-   the same for other addresses the host serves (kwnode/network.ts:
+//                 each kwnode's Docker and published ports)
 //   10.0.2.15     the guest (handed out by DHCP)
+//
+// The host may also serve whole networks beyond the subnet (NetStack.serve()
+// with "A.B.C.D/LEN"; kwnode/network.ts: the nodes' kw network): TCP to any
+// address and port in one goes to its handler, other protocols as to any
+// address.
 //
 // UDP other than DHCP and DNS goes to the backend's udp() as flows (guest
 // port, remote address and port), each closed after UDP_IDLE_MS without a
@@ -79,6 +89,9 @@ export interface NetConnection {
 	/** Bytes written but not yet sent. */
 	readonly buffered: number;
 }
+
+/** A TCP service of the host at 10.0.2.4 (NetStack.serve()): one guest connection to `port` of `address`, as a backend's connect(). */
+export type NetService = (ev: NetConnectionEvents, port: number, address: string) => NetConnection;
 
 /** Events a backend reports for one UDP flow. */
 export interface NetDatagramEvents {
@@ -204,6 +217,34 @@ const FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16;
 
 export const ip4 = (s: string): number => s.split(".").reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);
 export const ip4str = (n: number): string => `${n >>> 24}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+/** The address of the host's services (NetStack.serve()). */
+export const SERVICES_ADDRESS = "10.0.2.4";
+
+/** A network served whole (NetStack.serve()): its address and mask. */
+export interface ServedNetwork {
+	net: number;
+	mask: number;
+}
+
+/** "A.B.C.D/LEN" as a ServedNetwork (the address's host bits cleared), else null. */
+export function parseNetwork(s: string): ServedNetwork | null {
+	const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(s);
+	if (!m || m.slice(1, 5).some((b) => Number(b) > 255) || Number(m[5]) > 32) return null;
+	const len = Number(m[5]);
+	const mask = len ? (0xffffffff << (32 - len)) >>> 0 : 0;
+	return { net: (ip4(m.slice(1, 5).join(".")) & mask) >>> 0, mask };
+}
+
+/** The service of the most specific network in `networks` (longest mask first) holding `ip`. */
+export const networkService = (networks: readonly (ServedNetwork & { service: NetService })[], ip: number): NetService | undefined =>
+	networks.find((n) => ((ip & n.mask) >>> 0) === n.net)?.service;
+
+/** `networks` with `n` served by `service` (null: no more), longest mask first. */
+export function serveNetwork<T extends ServedNetwork>(networks: T[], n: ServedNetwork, entry: T | null): T[] {
+	const rest = networks.filter((o) => o.net !== n.net || o.mask !== n.mask);
+	if (entry) rest.push(entry);
+	return rest.sort((a, b) => b.mask - a.mask);
+}
 
 function parseMac(s: string): Uint8Array {
 	return Uint8Array.from(s.split(":").map((h) => parseInt(h, 16)));
@@ -438,9 +479,10 @@ class TcpConn implements TcpEndpoint {
 	}
 
 	connect(): void {
-		const host = this.stack.backendHost(this.ip);
+		const service = this.stack.service(this.ip, this.port);
+		const host = service ? "" : this.stack.backendHost(this.ip);
 		if (host === null) return this.refuse();
-		this.handle = this.stack.backend.connect({ host, port: this.port }, {
+		const ev: NetConnectionEvents = {
 			onConnect: () => {
 				if (this.state !== "connecting") return;
 				this.state = "synrcvd";
@@ -475,7 +517,8 @@ class TcpConn implements TcpEndpoint {
 					this.flush();
 				}
 			},
-		});
+		};
+		this.handle = service ? service(ev, this.port, ip4str(this.ip)) : this.stack.backend.connect({ host, port: this.port }, ev);
 	}
 
 	refuse(err?: Error | null): void {
@@ -593,6 +636,10 @@ export class NetStack implements NetDevice {
 	dns: number;
 	guest: number;
 	tcp: Map<string, TcpConn>;
+	/** The host's services, by address * 65536 + TCP port (port 0: the address's other ports). */
+	services = new Map<number, NetService>();
+	/** The networks the host serves whole, longest mask first. */
+	networks: (ServedNetwork & { service: NetService })[] = [];
 	/** UDP flows, least recently used first. */
 	udp: Map<string, UdpFlow>;
 	udpSweep: ReturnType<typeof setInterval> | null;
@@ -648,6 +695,29 @@ export class NetStack implements NetDevice {
 		} catch (e) {
 			this.log?.(`[net] dropped malformed frame: ${errorText(e)}`);
 		}
+	}
+
+	/**
+	 * Serves TCP `port` of `address` (a free address of the subnet) with
+	 * `service`, port 0 every port without a service of its own (null: no
+	 * more; the connections it has stay). `address` "A.B.C.D/LEN" (port 0) is
+	 * a network beyond the subnet: every port of every address in it, below
+	 * the addresses served alone and a more specific network.
+	 */
+	serve(port: number, service: NetService | null, address = SERVICES_ADDRESS): void {
+		const n = parseNetwork(address);
+		if (n) {
+			this.networks = serveNetwork(this.networks, n, service && { ...n, service });
+			return;
+		}
+		const key = ip4(address) * 65536 + port;
+		if (service) this.services.set(key, service);
+		else this.services.delete(key);
+	}
+
+	/** What serves TCP `port` of `ip`, if anything. */
+	service(ip: number, port: number): NetService | undefined {
+		return this.services.get(ip * 65536 + port) ?? this.services.get(ip * 65536) ?? networkService(this.networks, ip);
 	}
 
 	/** Reset every TCP connection and drop every UDP flow (the backend and the tunnel stay usable; the tunnel's packets are no longer taken). */

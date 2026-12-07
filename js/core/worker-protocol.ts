@@ -13,6 +13,7 @@
 
 import type { DiskSpec, DiskState, NetSpec, SkippedDisk } from "./devices.ts";
 import type { NetTunnelConfig } from "./net-tunnel.ts";
+import type { NetServiceDown, NetServiceUp } from "./net-services.ts";
 import type { DistroInfo } from "./distro.ts";
 import type { DisplayMode, DisplaySize } from "./display.ts";
 import type { SoundEvent, SoundFormat, SoundState } from "./sound.ts";
@@ -28,7 +29,7 @@ import type { FetchInit } from "./load.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
 import type { KernelSnapshot } from "./snapshot.ts";
 import type { ProfileOptions, ProfileReport } from "./profile.ts";
-import type { RemoteLease } from "./kwnode-host.ts";
+import type { RemoteLease } from "./kwnode/cores.ts";
 
 /**
  * A kernel or initrd source that crosses a thread: an absolute URL (the
@@ -57,7 +58,7 @@ export interface WorkerBootSpec {
 	aslr?: boolean;
 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
 	cpus?: number;
-	/** Remote CPUs and swap the owner leased from a kwnode (kwnode-host.ts); the worker's CPU threads and swap disk join it. */
+	/** Remote CPUs and swap the owner leased from a kwnode (kwnode/cores.ts); the worker's CPU threads and swap disk join it. */
 	remoteLeases?: RemoteLease[];
 	consoleSize?: { cols: number; rows: number };
 	/** Disk and network specs (devices.ts), built by the worker's registry. */
@@ -212,6 +213,8 @@ export type ToWorker =
 	| { t: "tunnel"; packets: Uint8Array[] }
 	/** netTunnel: the tunnel's address, routes, names and exit node DNS servers, whenever they change. */
 	| { t: "tunnel-config"; config: NetTunnelConfig }
+	/** The host's TCP services at 10.0.2.4 on the owner (net-services.ts): a port served, a connection's events (data transferred). */
+	| NetServiceDown
 	/** A kwshm call (shm.ts) for the worker's ShmDevice; answered by "shm-result" with the same rid. */
 	| { t: "shm"; rid: number; call: ShmCall }
 	/** kwserial, the ports' end (the owner's SerialHost) to the kernel's (SerialDevice.receive()), in order. */
@@ -291,6 +294,8 @@ export type FromWorker =
 	| { t: "tunnel"; packets: Uint8Array[] }
 	/** netTunnel: the guest set its network up again (a DHCP discover): the owner configures its tunnel address again. */
 	| { t: "tunnel-reset" }
+	/** The guest's connections to the owner's services at 10.0.2.4 (net-services.ts; data transferred). */
+	| NetServiceUp
 	/** virtio-gpu 3D: a command for the owner's renderer (data transferred), answered by "gpu-reply" when it has a rid. */
 	| { t: "gpu"; req: GpuRequest; rid?: number }
 	/** virtio-gpu 3D: the guest's first 3D use: load the renderer if it is not loaded or loading ("gpu-init" follows). */
