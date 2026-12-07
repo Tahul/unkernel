@@ -170,7 +170,7 @@ Co-developed-by: Joel Severin <joel.severin@icemanor.se>
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  arch/wasm/Kbuild                         |    1 +
- arch/wasm/Kconfig                        |  133 +++
+ arch/wasm/Kconfig                        |  137 +++
  arch/wasm/Kconfig.debug                  |    1 +
  arch/wasm/Makefile                       |   64 ++
  arch/wasm/include/asm/Kbuild             |   11 +
@@ -192,7 +192,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
  arch/wasm/include/asm/kw_emu.h           |  249 +++++
- arch/wasm/include/asm/kwcpu.h            |   81 ++
+ arch/wasm/include/asm/kwcpu.h            |   83 ++
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
  arch/wasm/include/asm/mmu.h              |   21 +
@@ -201,7 +201,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/panic.h            |   15 +
  arch/wasm/include/asm/park.h             |   74 ++
  arch/wasm/include/asm/pgalloc.h          |   42 +
- arch/wasm/include/asm/pgtable.h          |  535 +++++++++
+ arch/wasm/include/asm/pgtable.h          |  612 +++++++++++
  arch/wasm/include/asm/processor.h        |   98 ++
  arch/wasm/include/asm/ptrace.h           |   72 ++
  arch/wasm/include/asm/random.h           |    8 +
@@ -214,7 +214,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/syscall_wrapper.h  |   55 +
  arch/wasm/include/asm/thread_info.h      |   51 +
  arch/wasm/include/asm/time.h             |   19 +
- arch/wasm/include/asm/tlbflush.h         |   30 +
+ arch/wasm/include/asm/tlbbatch.h         |   16 +
+ arch/wasm/include/asm/tlbflush.h         |   38 +
  arch/wasm/include/asm/uaccess.h          |  108 ++
  arch/wasm/include/asm/unistd.h           |   13 +
  arch/wasm/include/asm/vmalloc.h          |    6 +
@@ -259,7 +260,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/sys.c                   |   27 +
  arch/wasm/kernel/syscall_table.c         |   24 +
  arch/wasm/kernel/time.c                  |  126 +++
- arch/wasm/kernel/traps.c                 |  259 +++++
+ arch/wasm/kernel/traps.c                 |  260 +++++
  arch/wasm/kernel/vmlinux.lds.S           |  110 ++
  arch/wasm/kernel/wait.c                  |  268 +++++
  arch/wasm/kernel/wasi.c                  |  382 +++++++
@@ -270,12 +271,12 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/mm/fault.c                     |  427 ++++++++
  arch/wasm/mm/init.c                      |   47 +
  arch/wasm/mm/sigpage.c                   |   63 ++
- arch/wasm/mm/tlb.c                       |  458 ++++++++
+ arch/wasm/mm/tlb.c                       |  547 +++++++++
  drivers/tty/hvc/Kconfig                  |   18 +
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 +++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 11146 insertions(+)
+ 107 files changed, 11343 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -321,6 +322,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/include/asm/syscall_wrapper.h
  create mode 100644 arch/wasm/include/asm/thread_info.h
  create mode 100644 arch/wasm/include/asm/time.h
+ create mode 100644 arch/wasm/include/asm/tlbbatch.h
  create mode 100644 arch/wasm/include/asm/tlbflush.h
  create mode 100644 arch/wasm/include/asm/uaccess.h
  create mode 100644 arch/wasm/include/asm/unistd.h
@@ -390,7 +392,7 @@ diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/Kconfig
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,137 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +menu "Wasm-specific options"
@@ -431,7 +433,11 @@ new file mode 100644
 +	select ARCH_HAS_UBSAN
 +	select ARCH_HAS_SYSCALL_WRAPPER
 +	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
++	select ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH if SMP
 +	select ARCH_HAS_PTE_SPECIAL
++	# PAGEMAP_SCAN with async write protection: the guest Vulkan driver
++	# (kwvk) finds with it the pages an app wrote in mapped memory
++	select HAVE_ARCH_USERFAULTFD_WP if USERFAULTFD
 +	select HAVE_PAGE_SIZE_4KB
 +	select VMALLOC_FLAT
 +	select HAVE_ARCH_MMAP_RND_BITS
@@ -1750,7 +1756,7 @@ diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kwcpu.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,83 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * The kwemu software CPU of the running CPU (arch/wasm/mm/tlb.c), and the
@@ -1803,7 +1809,9 @@ new file mode 100644
 +};
 +void kw_remote_note(u64 start, u64 end);
 +void kw_remote_set_shared(bool shared);
-+bool kw_mm_shared(struct mm_struct *mm);
++/* Around each run of a remote CPU (tlb.c): whether another CPU runs the mm too. */
++bool kw_remote_run_begin(struct mm_struct *mm);
++void kw_remote_run_end(int ev);
 +
 +/*
 + * User pages the kernel wrote through copy_to_user_page() (ptrace's
@@ -2270,7 +2278,7 @@ diff --git a/arch/wasm/include/asm/pgtable.h b/arch/wasm/include/asm/pgtable.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/pgtable.h
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,612 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_PGTABLE_H
@@ -2331,9 +2339,21 @@ new file mode 100644
 +#define _PAGE_PFN_SHIFT	10
 +#define _PAGE_PFN_MASK	GENMASK(53, 10)
 +
++/*
++ * Userfaultfd write protection: a bit above the PFN, which kwemu, kwnode
++ * and the uaccess walk ignore (the PTE is also read-only, which they
++ * honour). Swap PTEs keep it in bit 4, zero in their layout (below).
++ */
++#ifdef CONFIG_HAVE_ARCH_USERFAULTFD_WP
++#define _PAGE_UFFD	(1UL << 58)
++#define _PAGE_SWP_UFFD	_PAGE_USER
++#else
++#define _PAGE_UFFD	0
++#endif
++
 +/* Bits preserved by pte_modify(). */
 +#define _PAGE_CHG_MASK	(_PAGE_PFN_MASK | _PAGE_ACCESSED | _PAGE_DIRTY | \
-+			 _PAGE_SPECIAL)
++			 _PAGE_SPECIAL | _PAGE_UFFD)
 +
 +#define _PAGE_BASE	(_PAGE_PRESENT | _PAGE_ACCESSED | _PAGE_USER)
 +
@@ -2627,6 +2647,69 @@ new file mode 100644
 +	return __pte((pte_val(pte) & _PAGE_CHG_MASK) | pgprot_val(newprot));
 +}
 +
++#ifdef CONFIG_HAVE_ARCH_USERFAULTFD_WP
++static inline bool pte_uffd(pte_t pte)
++{
++	return !!(pte_val(pte) & _PAGE_UFFD);
++}
++
++static inline pte_t pte_mkuffd(pte_t pte)
++{
++	return pte_wrprotect(__pte(pte_val(pte) | _PAGE_UFFD));
++}
++
++static inline pte_t pte_clear_uffd(pte_t pte)
++{
++	return __pte(pte_val(pte) & ~_PAGE_UFFD);
++}
++
++static inline bool pte_swp_uffd(pte_t pte)
++{
++	return !!(pte_val(pte) & _PAGE_SWP_UFFD);
++}
++
++static inline pte_t pte_swp_mkuffd(pte_t pte)
++{
++	return __pte(pte_val(pte) | _PAGE_SWP_UFFD);
++}
++
++static inline pte_t pte_swp_clear_uffd(pte_t pte)
++{
++	return __pte(pte_val(pte) & ~_PAGE_SWP_UFFD);
++}
++
++/* no PMD leaves (no THP): only for the generic code to build */
++static inline bool pmd_uffd(pmd_t pmd)
++{
++	return pte_uffd(pmd_pte(pmd));
++}
++
++static inline pmd_t pmd_mkuffd(pmd_t pmd)
++{
++	return pte_pmd(pte_mkuffd(pmd_pte(pmd)));
++}
++
++static inline pmd_t pmd_clear_uffd(pmd_t pmd)
++{
++	return pte_pmd(pte_clear_uffd(pmd_pte(pmd)));
++}
++
++static inline bool pmd_swp_uffd(pmd_t pmd)
++{
++	return pte_swp_uffd(pmd_pte(pmd));
++}
++
++static inline pmd_t pmd_swp_mkuffd(pmd_t pmd)
++{
++	return pte_pmd(pte_swp_mkuffd(pmd_pte(pmd)));
++}
++
++static inline pmd_t pmd_swp_clear_uffd(pmd_t pmd)
++{
++	return pte_pmd(pte_swp_clear_uffd(pmd_pte(pmd)));
++}
++#endif /* CONFIG_HAVE_ARCH_USERFAULTFD_WP */
++
 +#define pgprot_noncached(prot)		(prot)
 +#define pgprot_writecombine(prot)	(prot)
 +
@@ -2755,7 +2838,9 @@ new file mode 100644
 +/* --- swap entries (riscv layout) --------------------------------------- */
 +/*
 + *	bit            0:	_PAGE_PRESENT (zero)
-+ *	bit       1 to 5:	(zero; bit 5 is _PAGE_PROT_NONE)
++ *	bit       1 to 3:	(zero)
++ *	bit            4:	_PAGE_SWP_UFFD
++ *	bit            5:	_PAGE_PROT_NONE (zero)
 + *	bit            6:	exclusive marker
 + *	bits      7 to 11:	swap type
 + *	bits 12 to XLEN-1:	swap offset
@@ -3495,11 +3580,32 @@ new file mode 100644
 +#endif
 +
 +#endif /* _ASM_WASM_TIME_H */
+diff --git a/arch/wasm/include/asm/tlbbatch.h b/arch/wasm/include/asm/tlbbatch.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/tlbbatch.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_TLBBATCH_H
++#define _ASM_WASM_TLBBATCH_H
++
++#include <linux/cpumask.h>
++
++/*
++ * Reclaim's pending flush (mm/tlb.c): the CPUs that had the unmapped
++ * pages' mms loaded.
++ */
++struct arch_tlbflush_unmap_batch {
++	struct cpumask cpumask;
++};
++
++#endif /* _ASM_WASM_TLBBATCH_H */
 diff --git a/arch/wasm/include/asm/tlbflush.h b/arch/wasm/include/asm/tlbflush.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/tlbflush.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,38 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_TLBFLUSH_H
@@ -3516,6 +3622,14 @@ new file mode 100644
 +void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr);
 +void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
 +		     unsigned long end);
++
++#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
++bool arch_tlbbatch_should_defer(struct mm_struct *mm);
++void arch_tlbbatch_add_pending(struct arch_tlbflush_unmap_batch *batch,
++			       struct mm_struct *mm, unsigned long start,
++			       unsigned long end);
++void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch);
++#endif
 +
 +/* wasm_yield() from task context; SMP: flushes do not wait for it (tlb.c). */
 +#ifdef CONFIG_SMP
@@ -9717,7 +9831,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,260 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -9914,8 +10028,9 @@ new file mode 100644
 +#ifdef CONFIG_KW_REMOTE_CPUS
 +		if (kw_cpu_remote() && !step && !prof) {
 +			/* Threads of the mm on other CPUs too: the host's coherent mode. */
-+			kw_remote_set_shared(kw_mm_shared(current->mm));
++			kw_remote_set_shared(kw_remote_run_begin(current->mm));
 +			ev = wasm_remote_run(cpu, &regs->user);
++			kw_remote_run_end(ev);
 +		} else
 +#endif
 +			ev = kw_run(cpu, &regs->user);
@@ -11383,8 +11498,8 @@ diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/mm/tlb.c
-@@ -0,0 +1,458 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
+@@ -0,0 +1,547 @@
++// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * The kwemu software CPU: one per kernel CPU. Its translation cache plays
 + * the role of the TLB for the currently loaded user page table.
@@ -11413,6 +11528,7 @@ new file mode 100644
 +#include <asm/mmu_context.h>
 +#include <asm/tlbflush.h>
 +#include <asm/wasm.h>
++#include <trace/events/ipi.h>
 +
 +static u64 kw_cpu_storage[KW_CPU_SIZE / sizeof(u64)] __aligned(64);
 +
@@ -11541,7 +11657,7 @@ new file mode 100644
 + * (lazy TLB) and stays in the mask, which alone would make every task
 + * moved to a remote CPU look shared (traps.c, the host's coherent mode).
 + */
-+bool kw_mm_shared(struct mm_struct *mm)
++static bool kw_mm_shared(struct mm_struct *mm)
 +{
 +	int self = smp_processor_id(), c;
 +
@@ -11549,6 +11665,55 @@ new file mode 100644
 +		if (c != self && !READ_ONCE(per_cpu(kw_mm_idle, c)))
 +			return true;
 +	return false;
++}
++
++/*
++ * The mm this remote CPU's node runs without coherence (its writes kept
++ * there across ticks, the full quantum), from before kw_mm_shared() found
++ * no other CPU on it to the run's end. A CPU that starts running that mm
++ * (switch_mm()) interrupts such a run, and the next run is coherent:
++ *   remote CPU:   lazy_mm = mm; smp_mb(); another CPU on mm?  coherent run
++ *   joining CPU:  on mm (mask, not idle); smp_mb(); lazy_mm?  IPI
++ * kw_remote_lazy_kept: a lazy run ended at a tick, so the node may keep its
++ * writes; they come home before a coherent run, whose host checks every
++ * page against home and would send home's bytes over them.
++ */
++static DEFINE_PER_CPU(struct mm_struct *, kw_remote_lazy_mm);
++static DEFINE_PER_CPU(bool, kw_remote_lazy_kept);
++
++bool kw_remote_run_begin(struct mm_struct *mm)
++{
++	WRITE_ONCE(*this_cpu_ptr(&kw_remote_lazy_mm), mm);
++	smp_mb();
++	if (!kw_mm_shared(mm))
++		return false;
++	WRITE_ONCE(*this_cpu_ptr(&kw_remote_lazy_mm), NULL);
++	if (this_cpu_read(kw_remote_lazy_kept)) {
++		this_cpu_write(kw_remote_lazy_kept, false);
++		kw_remote_sync();
++	}
++	return true;
++}
++
++void kw_remote_run_end(int ev)
++{
++	if (this_cpu_read(kw_remote_lazy_mm)) {
++		WRITE_ONCE(*this_cpu_ptr(&kw_remote_lazy_mm), NULL);
++		this_cpu_write(kw_remote_lazy_kept, ev == KW_EV_BUDGET);
++	}
++}
++
++/* This CPU starts running mm's user code: a lazy remote run of it ends. */
++static void kw_mm_join(struct mm_struct *mm)
++{
++	int self = smp_processor_id(), c;
++
++	if (cpumask_empty(&kw_remote_cpus))
++		return;
++	smp_mb();
++	for_each_cpu(c, &kw_remote_cpus)
++		if (c != self && READ_ONCE(per_cpu(kw_remote_lazy_mm, c)) == mm)
++			smp_send_reschedule(c);
 +}
 +#endif
 +
@@ -11575,7 +11740,6 @@ new file mode 100644
 +	}
 +#endif
 +#ifdef CONFIG_SMP
-+	WRITE_ONCE(*this_cpu_ptr(&kw_mm_idle), 0);
 +	if (next == kw_loaded_mm) {
 +		if (this_cpu_read(kw_tlb_lazy)) {
 +			this_cpu_write(kw_tlb_lazy, 0);
@@ -11585,8 +11749,15 @@ new file mode 100644
 +				kw_tlb_all();
 +			}
 +		}
++		if (this_cpu_read(kw_mm_idle)) {
++			WRITE_ONCE(*this_cpu_ptr(&kw_mm_idle), 0);
++#ifdef CONFIG_KW_REMOTE_CPUS
++			kw_mm_join(next);
++#endif
++		}
 +		return;
 +	}
++	WRITE_ONCE(*this_cpu_ptr(&kw_mm_idle), 0);
 +	/* In use from here: a flusher that sees the mask bit below waits. */
 +	this_cpu_write(kw_tlb_lazy, 0);
 +	smp_mb();
@@ -11611,6 +11782,9 @@ new file mode 100644
 +	kw_tlb_pgd(__pa(next->pgd));
 +#endif
 +	kw_loaded_mm = next;
++#ifdef CONFIG_KW_REMOTE_CPUS
++	kw_mm_join(next);
++#endif
 +}
 +
 +#ifdef CONFIG_SMP
@@ -11635,8 +11809,9 @@ new file mode 100644
 + * Whether @cpu may flush later instead of answering a flush now: it is in
 + * lazy TLB mode (above; kw_yield_to_host() too), or its kwemu is inside a
 + * JIT compile, a few hundred microseconds of host time in which the CPU
-+ * takes no interrupt (kw_emu.h, "Flushes during a JIT compile"). In one, kwemu runs no user
-+ * code and reads no user memory or page table, and at its end, if it sees
++ * takes no interrupt (kw_emu.h, "Flushes during a JIT compile"). In one,
++ * kwemu runs no user code and reads no user memory or page table, and at
++ * its end, if it sees
 + * flush_all, it flushes everything (as kw_flush_tlb_all()) before it runs
 + * user code again. The same pairing as for lazy TLB:
 + *   flusher:  flush_all = 1; smp_mb();      jit_busy (acquire)?  skip : IPI
@@ -11644,7 +11819,8 @@ new file mode 100644
 + * The acquires pair with kwemu's release store of jit_busy = 1 (and with
 + * kw_yield_to_host()'s of kw_tlb_lazy), so the user stores that CPU made
 + * before are visible here before the caller frees or reuses their pages
-+ * (as csd_unlock() makes them when the CPU answers). A flush of a range becomes a flush of everything there.
++ * (as csd_unlock() makes them when the CPU answers). A flush of a range
++ * becomes a flush of everything there.
 + */
 +static bool kw_flush_later(int cpu)
 +{
@@ -11693,6 +11869,34 @@ new file mode 100644
 +
 +	kw_flush_cpus(mm_cpumask(mm), &f);
 +}
++
++#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
++/*
++ * Reclaim's unmaps flush once per batch, not once per page: a remote CPU
++ * answers a flush by ending its run, a network round trip, and a flush per
++ * page held reclaim to a page per round trip while a remote task faulted
++ * memory in faster (swap from a remote CPU stalled).
++ */
++bool arch_tlbbatch_should_defer(struct mm_struct *mm)
++{
++	return true;
++}
++
++void arch_tlbbatch_add_pending(struct arch_tlbflush_unmap_batch *batch,
++			       struct mm_struct *mm, unsigned long start,
++			       unsigned long end)
++{
++	cpumask_or(&batch->cpumask, &batch->cpumask, mm_cpumask(mm));
++}
++
++void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch)
++{
++	struct kw_flush f = { };
++
++	kw_flush_cpus(&batch->cpumask, &f);
++	cpumask_clear(&batch->cpumask);
++}
++#endif
 +
 +/*
 + * Every CPU. One in lazy TLB mode need not answer either: it flushes when

@@ -273,7 +273,25 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
   and removes it from the previous mm (still referenced: lazy TLB
   refcount). `flush_tlb_*()` runs `kw_flush_tlb_*` here and, through
   `smp_call_function_many()` with wait, on every other CPU in the mask
-  that uses the mm.
+  that uses the mm. Reclaim's unmaps are batched
+  (`ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH`, SMP only): `arch_tlbbatch_flush()`
+  flushes everything once on the CPUs collected, instead of once per page,
+  which a remote CPU answers with a network round trip each (swap from a
+  remote CPU stalled at 166 pages out; 2026-12-06, 23 ms link: 23,106 out
+  and 9,831 in within 15 min).
+- A remote CPU (`KW_REMOTE_CPUS`, node/README.md) runs its node lazily
+  (writes kept there across ticks, a 20 ms quantum) only while no other
+  CPU runs the mm (in `mm_cpumask` and not idle on it). `kw_remote_run_begin()`
+  publishes the mm (`kw_remote_lazy_mm`) before it checks, and a CPU that starts
+  running that mm (`switch_mm()`, from another mm or back from lazy TLB)
+  checks it after it is in the mask and sends a reschedule IPI, which ends
+  the run with its writes home (Dekker pairing, `smp_mb()` on both sides),
+  so the next run checks again; writes a lazy run kept at a tick come home
+  before a coherent run (tlb.c). A writer pinned to the remote CPU, seen from a reader
+  on CPU 0 that wakes from sleep (ipseity's node, 22.5 ms round trip,
+  2026-12-05): the first change after the wake-up came 83-104 ms later on
+  average (worst 222 ms) without the IPI, 25-28 ms (worst 51 ms, about one
+  round trip) with it.
 - New code: a guest's IC IVAU on one CPU reaches every CPU at its next
   block boundary through kwemu's code epoch; the kernel does nothing
   (kw_emu.h; a64/tier.md, Coherence).

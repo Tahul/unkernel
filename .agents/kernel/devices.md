@@ -769,7 +769,7 @@ bit): the CACHE_META getattr path skips the flush of dirty pages and a
 refresh rewrites the inode from the server, which could truncate pending
 writes.
 
-kw_defconfig: NETWORK_FILESYSTEMS (the menu that holds 9P_FS; nothing else
-in it is on), NET_9P (selects NETFS_SUPPORT), NET_9P_FD, 9P_FS; not
+kw_defconfig: NETWORK_FILESYSTEMS (the menu that holds 9P_FS and the
+NFSv4.2 client for /kw, node/README.md; nothing else in it is on), NET_9P (selects NETFS_SUPPORT), NET_9P_FD, 9P_FS; not
 9P_FS_POSIX_ACL, 9P_FSCACHE or the virtio, Xen, RDMA and USB transports.
 kwtest checks that the type is registered.

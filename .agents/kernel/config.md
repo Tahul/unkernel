@@ -283,7 +283,7 @@
 ## What is off
 
 - IPV6, modules, kallsyms and BPF_SYSCALL are off (the SMP kernel
-  has BPF_CGDEV_ONLY, above); KEYS is off in the UP kernel. SECCOMP and SECCOMP_FILTER are on (filters run on the BPF
+  has BPF_CGDEV_ONLY, above). KEYS is on in both (the NFS client's idmapper, and the kubelet's kernel.keys sysctls). SECCOMP and SECCOMP_FILTER are on (filters run on the BPF
   interpreter; syscalls a filter always allows skip it).
 - IKCONFIG/IKCONFIG_PROC: clang crashes on `kernel/configs.o`.
 

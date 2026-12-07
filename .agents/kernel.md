@@ -186,6 +186,9 @@ a patch re-export.
 - User page tables use the RISC-V Sv48 layout and PTE bits whatever the
   guest ISA (`_PAGE_PROT_NONE` = G, arch/riscv's swap format), in 4 levels
   with the P4D folded; kwemu walks them like hardware.
+- `HAVE_ARCH_USERFAULTFD_WP`: `_PAGE_UFFD` is PTE bit 58 (above the PFN,
+  ignored by kwemu, kwnode and the uaccess walk), `_PAGE_SWP_UFFD` bit 4
+  of swap PTEs; kwvk uses it with `PAGEMAP_SCAN` (vk.md, Device memory).
 - vmalloc returns direct-mapped memory (`mm/vmalloc-flat.c`), so `vmap()`
   of scattered pages returns NULL (FUSE readdir and erofs's lz4 avoid it
   with VMALLOC_FLAT; nothing else in this config hits it).
