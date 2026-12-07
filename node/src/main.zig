@@ -18,6 +18,7 @@ const exec = @import("exec.zig");
 const lease = @import("lease.zig");
 const machine = @import("machine.zig");
 const sandbox = @import("sandbox.zig");
+const zygote = @import("zygote.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
 const log = @import("log.zig").log;
@@ -28,6 +29,8 @@ pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    // In the EXEC sandbox, started by kwnode itself (sandbox.zig).
+    if (args.len >= 2 and std.mem.eql(u8, args[1], zygote.flag)) return zygote.main(args[2..]);
     var path: []const u8 = "kwnode.toml";
     var check_only = false;
     var i: usize = 1;
@@ -88,7 +91,7 @@ pub fn main(init: std.process.Init) !u8 {
     });
     if (check_only) return 0;
     if (cfg.exec) sandbox.setup(io, arena, cfg.gpu) catch |e| {
-        log("exec = true needs root, {s}, setpriv, the user {s} and the directory {s}: {s}", .{ sandbox.bwrap, sandbox.user, sandbox.tree, @errorName(e) });
+        log("exec = true needs root, {s}, the user {s} and the directory {s}: {s}", .{ sandbox.bwrap, sandbox.user, sandbox.tree, @errorName(e) });
         return 2;
     };
     exec.setup(cfg.executor, cfg.ram, init.environ_map) catch |e| {
@@ -137,6 +140,7 @@ test {
     _ = @import("swap.zig");
     _ = @import("proc.zig");
     _ = @import("relay.zig");
+    _ = zygote;
     _ = @import("runner.zig");
     _ = @import("stats.zig");
 }

@@ -104,9 +104,9 @@ pub const Proc = struct {
             error.BadRequest => "bad request: argv (a command, no NUL, no '=' in its name), env (names without '=' or NUL), cwd, tty, cols, rows",
             else => "bad request: not JSON",
         });
-        const cmd = sandbox.command(arena_state.allocator(), .{ .argv = req.argv, .env = &req.env, .cwd = req.cwd }) catch return p.sendErr("cannot start the process");
-        var child = Child.spawn(cmd, if (req.tty) .{ .cols = req.cols, .rows = req.rows } else null) catch |e| return p.sendErr(switch (e) {
-            error.ExecFailed => "cannot run bubblewrap",
+        const prog: sandbox.Program = .{ .argv = req.argv, .env = &req.env, .cwd = req.cwd };
+        var child = Child.spawn(arena_state.allocator(), prog, if (req.tty) .{ .cols = req.cols, .rows = req.rows } else null) catch |e| return p.sendErr(switch (e) {
+            error.NoSandbox => "the sandbox is not running (kwnode's log says why)",
             else => "cannot start the process",
         });
         defer child.close();
@@ -214,7 +214,7 @@ const State = struct {
             const err_i = add(&pfd, &n, c.err, linux.POLL.IN, c.err >= 0);
             // A pty's master twice: for its output and for room for stdin.
             const in_i = add(&pfd, &n, c.in, linux.POLL.OUT, want_in);
-            const pid_i = add(&pfd, &n, c.pidfd, linux.POLL.IN, status == null);
+            const pid_i = add(&pfd, &n, c.status, linux.POLL.IN, status == null);
             var timeout: i32 = -1;
             if (kill_at) |t| if (!killed) {
                 const left = t - std.Io.Clock.awake.now(p.io).toNanoseconds();
@@ -269,16 +269,12 @@ const State = struct {
                 }
             };
             if (pid_i) |i| if (pfd[i].revents != 0) {
-                var s: u32 = 0;
-                if (linux.errno(linux.waitpid(c.pid, &s, 0)) == .SUCCESS) {
-                    status = s;
-                    c.pid = 0;
-                }
+                status = c.reap();
             };
         }
         if (failed) return;
         const s = status.?;
-        // bwrap exits 128+N when its program died of signal N, as a shell reports it.
+        // The program's init exits 128+N when it died of signal N, as a shell reports it.
         const code = linux.W.EXITSTATUS(s);
         frame[9..11].* = if (linux.W.IFSIGNALED(s))
             .{ 1, @truncate(@intFromEnum(linux.W.TERMSIG(s))) }

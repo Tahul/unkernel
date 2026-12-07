@@ -164,6 +164,7 @@ node):
 | kwapp client SIGSTOPped | the same | 26.5 s 3/3 (the node's 25 s user timeout: frames unacked) |
 | kwapp client cut off (iptables) | the same | 26.1-26.6 s 3/3 |
 | kwapp's node killed | the same | 1.15-1.16 s 3/3 (PDEATHSIG, bwrap `--die-with-parent`) |
+| a program's node killed (2026-12-07, the zygote) | `sh` ignoring HUP and TERM, in `sleep 600` | 49 ms (the zygote's socket ends; each program's init dies with it, PDEATHSIG, and its PID namespace with the init) |
 | kwapp through the head, client SIGKILLed | the same | 1.09-1.12 s 3/3 (with the fix) |
 
 After each, `nvidia-smi --query-compute-apps` listed only the deployed
@@ -456,11 +457,13 @@ comes as ERROR), 1 round trip instead of 2; after it (2026-12-07) EXEC of
 `true` from the Mac is ping + spawn, power-gpu 5.2 + 9.8 ms, ipseity
 25.2 + 27.4 ms, and `test/kwnode-live.test.ts` holds it under 2 round
 trips at a simulated 300 ms. (b) The sandbox: 9-25 ms per program for mount
-namespace set-up repeated each time; proposal: build the sandbox once per
-node (a long-lived process inside bwrap's namespaces that forks each
-program and drops to kwuser itself: setresuid, capabilities and
-no_new_privs as setpriv does), leaving fork + exec + the drop, about
-1.5-3 ms by the setpriv measurement (less in-process). (c) The guest's
+namespace set-up repeated each time. Fixed: the sandbox is built once per
+node and its zygote starts each program (node/README.md, Remote
+execution); the spawn is now 1.5 ms on power-gpu and 2.1 ms on ipseity
+(2026-12-07). Of ipseity's 27 ms, 21 were one NFS round trip for the
+program's chdir into `/kw`: the NFS access cache ignores entries older
+than a process's "login", and each program, a child of root, was one;
+the zygote runs as kwuser now. (c) The guest's
 3-12 ms unsplit: proposal: timestamps in kwrun's host command (stream
 opened, exit received, output closed, command returned). Against ssh:
 kwrun is 5-6x faster than a new ssh connection and 1.4-2x slower than

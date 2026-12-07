@@ -60,7 +60,8 @@ a guest uses several nodes, their cores one CPU range after another.
 | `src/runner.zig` | a core's executor thread: its RUNs, so that INTERRUPT is read meanwhile |
 | `src/relay.zig` | GPU and SERVICE streams: bytes relayed to a local socket, on a thread of their own |
 | `src/proc.zig` | EXEC streams: a program's stdio, signals and exit, on a thread of its own |
-| `src/sandbox.zig` | the EXEC sandbox: bubblewrap, setpriv, the program's environment |
+| `src/sandbox.zig` | the EXEC sandbox: bubblewrap once, the zygote's client, a program's stdio |
+| `src/zygote.zig` | the zygote in the sandbox: a PID and mount namespace per program, the drop to kwuser, its exec |
 | `src/proto.zig` | frames and page encodings |
 | `src/transport.zig` | the connection: raw TCP or WebSocket, KWNODE_NET, keepalive |
 | `src/exec.zig` | a remote core: kwemu on shadow page tables, write tracking, lazy write-back, on either executor |
@@ -296,23 +297,34 @@ power-gpu (8 ms round trip; 100 MiB `dd`, 2026-12-07): 23 MB/s written
 
 With `exec = true` (OFFER bit 8) a guest runs this machine's programs
 natively: `kwrun` in the guest opens an EXEC stream (PROTOCOL.md, Remote
-execution). Each runs on a thread of its own, sandboxed with bubblewrap:
+execution). Each stream runs on a thread of its own. The sandbox is built
+once, at start: bubblewrap (run as root, Ubuntu's AppArmor refusing user
+namespaces to other users) around the zygote (`kwnode --zygote`,
+`src/zygote.zig`), which starts every program. Each program runs:
 
-- as `kwuser` (bwrap runs as root, Ubuntu's AppArmor refusing user
-  namespaces to other users, then `setpriv` drops to kwuser with no
-  groups, no capability in any set, the bounding set included, and
-  `no_new_privs`); the guest's environment reaches the program alone
-  (`env -i` after setpriv), never bwrap or setpriv, which run as root;
+- as `kwuser`, with no groups, no capability in any set (the bounding
+  set included) and `no_new_privs`; the guest's environment takes effect
+  only then, never in a process that runs as root;
 - seeing this machine's `/usr`, `/etc` (and `/bin`, `/lib` and the like)
   read-only, so its native programs run, `/kw` read-write, a private
   `/tmp`, its own `/proc` and `/dev`, and nothing else (no `/root`,
   `/home`, `/run`, kwnode's files); network as the machine's;
-- in its own PID namespace, its own session and process group, with no
-  descriptor of kwnode's; it dies with kwnode.
+- in its own PID and mount namespace (it is PID 2, its init PID 1), its
+  own session and process group, with no descriptor of kwnode's; it dies
+  with kwnode.
+
+A program costs the zygote's fork and its exec, not a new sandbox or a
+fork of kwnode (2026-12-07, `true`: 1.5 ms on power-gpu, 2.1 ms on
+ipseity, against 9.8 and 27.4 ms with bubblewrap, setpriv and env per
+program; on ipseity 1.9 ms against 64 ms once kwnode held 1 GiB of swap).
+The zygote runs as kwuser with the capabilities it needs (namespaces, the
+drop, signals): a program's NFS access checks in `/kw` are then cached
+from one program to the next, where as root's child each program paid a
+round trip to the server (21 ms from ipseity) for its directory alone.
 
 kwnode refuses to start with `exec = true` unless it runs as root and
-finds `/usr/bin/bwrap` (`apt install bubblewrap`), `setpriv`, the user
-`kwuser` and `/kw`. A program runs what this machine can run (amd64 here);
+finds `/usr/bin/bwrap` (`apt install bubblewrap`), the user `kwuser` and
+`/kw`. A program runs what this machine can run (amd64 here);
 through the head, the node is chosen by the program's ELF architecture
 among others (The head).
 

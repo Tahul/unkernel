@@ -1,34 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 //! The EXEC sandbox (node/README.md, Remote execution): how a program of
-//! this machine is started for a guest. bubblewrap runs as root (Ubuntu's
-//! AppArmor refuses user namespaces to others) with an empty environment
-//! and builds the sandbox: this machine's /usr and /etc read-only, the
-//! shared tree /kw read-write, a private /tmp, its own /proc, /dev and
-//! PIDs. setpriv then drops to `kwuser` (no groups, no capability in any
-//! set, the bounding set included, no_new_privs), and only then does
-//! `env -i` give the program the guest's environment: nothing the guest
-//! sends reaches a process that runs as root (LD_PRELOAD into bwrap would
-//! be root on this machine).
+//! this machine is started for a guest. Once, at start, bubblewrap runs as
+//! root (Ubuntu's AppArmor refuses user namespaces to others) with an
+//! empty environment and builds the sandbox: this machine's /usr and /etc
+//! read-only, the shared tree /kw read-write, its own /dev. In it runs the
+//! zygote (zygote.zig), which starts each program in a PID and mount
+//! namespace of its own (its /proc and /tmp) as `kwuser` (no groups, no
+//! capability in any set, the bounding set included, no_new_privs); only
+//! then does the guest's environment take effect: nothing the guest sends
+//! reaches a process that runs as root (LD_PRELOAD there would be root on
+//! this machine).
 //!
-//! `setup` runs once at start (main thread); the rest on an EXEC stream's
-//! thread. After fork the child makes system calls only.
+//! `setup` runs once at start (main thread); `Child.spawn` on an EXEC
+//! stream's thread, one request at a time on the zygote's socket.
 
 const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys.zig").sys;
+const zygote = @import("zygote.zig");
 
 /// The machine-wide shared tree, the same path on every machine.
 pub const tree = "/kw";
 pub const user = "kwuser";
 pub const bwrap = "/usr/bin/bwrap";
-const setpriv = "/usr/bin/setpriv";
-const env_bin = "/usr/bin/env";
-
-/// The outer bwrap ignores these, so that a signal for the process group
-/// reaches the program without killing the sandbox around it (`env
-/// --default-signal` restores them inside); SIGKILL still ends it all.
-const ignored = [_]linux.SIG{ .HUP, .INT, .QUIT, .USR1, .USR2, .PIPE, .ALRM, .TERM, .TSTP, .TTIN, .TTOU, .XCPU, .XFSZ, .VTALRM, .PROF };
 
 var uid: u32 = 0;
 var gid: u32 = 0;
@@ -38,8 +33,6 @@ var root_args: std.ArrayList([]const u8) = .empty;
 /// bwrap's arguments for the GPU's devices, with `gpu = true`.
 var gpu_args: std.ArrayList([]const u8) = .empty;
 
-/// Checks what EXEC needs on this machine; with `gpu`, programs see the
-/// GPU's devices (/dev/nvidia*, /dev/dri).
 /// The NOFILE limit programs get: kwnode's own before raiseNofile().
 var program_nofile: linux.rlimit = .{ .cur = 1024, .max = 1024 };
 
@@ -52,9 +45,11 @@ pub fn raiseNofile() void {
     _ = linux.setrlimit(.NOFILE, &l);
 }
 
+/// Checks what EXEC needs on this machine and starts the zygote; with
+/// `gpu`, programs see the GPU's devices (/dev/nvidia*, /dev/dri).
 pub fn setup(io: std.Io, arena: std.mem.Allocator, gpu: bool) !void {
     if (linux.geteuid() != 0) return error.NotRoot;
-    for ([_][*:0]const u8{ bwrap, setpriv, env_bin }) |p| if (linux.access(p, linux.X_OK) != 0) return error.NoBubblewrapOrSetpriv;
+    if (linux.access(bwrap, linux.X_OK) != 0) return error.NoBubblewrap;
     if (linux.access(tree, linux.F_OK) != 0) return error.NoSharedTree;
     // (std.process.posixGetUserInfo does not build in Zig 0.16.)
     const passwd = std.Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", arena, .limited(1 << 22)) catch return error.NoKwuser;
@@ -70,7 +65,16 @@ pub fn setup(io: std.Io, arena: std.mem.Allocator, gpu: bool) !void {
             try root_args.appendSlice(arena, &.{ "--ro-bind", p, p });
         }
     }
-    if (!gpu) return;
+    if (gpu) try gpuDevices(io, arena);
+    var exe: [std.fs.max_path_bytes]u8 = undefined;
+    const n = linux.readlink("/proc/self/exe", &exe, exe.len);
+    if (linux.errno(n) != .SUCCESS) return error.NoExe;
+    zy.cmd = try zygoteCommand(arena, exe[0..n]);
+    zy.io = io;
+    try zy.start();
+}
+
+fn gpuDevices(io: std.Io, arena: std.mem.Allocator) !void {
     var dev = try std.Io.Dir.cwd().openDir(io, "/dev", .{ .iterate = true });
     defer dev.close(io);
     var it = dev.iterate();
@@ -115,39 +119,122 @@ pub const Program = struct {
     cwd: []const u8,
 };
 
-/// bwrap's argv and environment (empty) for `prog`, NUL-terminated.
+/// bwrap's argv and environment (empty) for the zygote, NUL-terminated.
 pub const Command = struct {
     argv: [:null]?[*:0]const u8,
     envp: [:null]?[*:0]const u8,
 };
 
-pub fn command(a: std.mem.Allocator, prog: Program) !Command {
+fn zygoteCommand(a: std.mem.Allocator, exe: []const u8) !Command {
     var args: std.ArrayList([]const u8) = .empty;
-    const dir = workDir(prog.cwd);
-    try args.appendSlice(a, &.{ bwrap, "--die-with-parent", "--unshare-pid", "--ro-bind", "/usr", "/usr" });
+    try args.appendSlice(a, &.{ bwrap, "--unshare-pid", "--ro-bind", "/usr", "/usr" });
     try args.appendSlice(a, root_args.items);
     try args.appendSlice(a, &.{ "--ro-bind", "/etc", "/etc" });
     // Ubuntu's /etc/resolv.conf points into it.
     try args.appendSlice(a, &.{ "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve" });
-    try args.appendSlice(a, &.{ "--proc", "/proc", "--dev", "/dev", "--perms", "1777", "--tmpfs", "/tmp", "--bind", tree, tree, "--chdir", dir });
+    try args.appendSlice(a, &.{ "--proc", "/proc", "--dev", "/dev", "--perms", "1777", "--tmpfs", "/tmp", "--bind", tree, tree, "--chdir", tree });
     try args.appendSlice(a, gpu_args.items);
-    try args.appendSlice(a, &.{ "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID", "--" });
-    try args.appendSlice(a, &.{ setpriv, try std.fmt.allocPrint(a, "--reuid={d}", .{uid}), try std.fmt.allocPrint(a, "--regid={d}", .{gid}), "--clear-groups", "--no-new-privs", "--inh-caps=-all", "--bounding-set=-all", "--" });
-    // The guest's environment from here on only, as kwuser.
-    try args.appendSlice(a, &.{ env_bin, "-i", "--default-signal", "--" });
-    var it = prog.env.map.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "PWD")) try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }));
-    try args.append(a, try std.fmt.allocPrint(a, "PWD={s}", .{dir}));
-    try args.appendSlice(a, prog.argv);
+    try args.appendSlice(a, &.{ "--ro-bind", exe, zygote.exe_in_sandbox });
+    // A PID and mount namespace per program (SYS_ADMIN), the drop to kwuser
+    // (SETUID, SETGID, SETPCAP for the bounding set), signals to it (KILL).
+    for ([_][]const u8{ "CAP_SYS_ADMIN", "CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP", "CAP_KILL" }) |c| try args.appendSlice(a, &.{ "--cap-add", c });
+    try args.appendSlice(a, &.{ "--", zygote.exe_in_sandbox, zygote.flag });
+    for ([_]u64{ uid, gid, program_nofile.cur, program_nofile.max }) |v| try args.append(a, try std.fmt.allocPrint(a, "{d}", .{v}));
     const argv = try a.allocSentinel(?[*:0]const u8, args.items.len, null);
-    for (args.items, argv) |s, *d| d.* = try a.dupeZ(u8, s);
+    for (args.items, argv) |x, *d| d.* = try a.dupeZ(u8, x);
     return .{ .argv = argv, .envp = try a.allocSentinel(?[*:0]const u8, 0, null) };
 }
 
+/// The zygote: its socket, and the bwrap around it (a child of kwnode's).
+const Zygote = struct {
+    io: std.Io = undefined,
+    cmd: Command = undefined,
+    /// Held around a request and its answer, and a restart.
+    mutex: std.Io.Mutex = .init,
+    sock: linux.fd_t = -1,
+    pid: linux.pid_t = 0,
+
+    /// Starts bwrap and the zygote in it; the zygote's end of the socket is its fd 3.
+    fn start(z: *Zygote) !void {
+        var pair: [2]linux.fd_t = undefined;
+        _ = try sys(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &pair));
+        errdefer for (pair) |f| {
+            _ = linux.close(f);
+        };
+        // Room for a whole request (SEQPACKET sends it as one message).
+        const size: c_int = zygote.max_msg + (64 << 10);
+        for (pair) |f| for ([_]u32{ linux.SO.SNDBUFFORCE, linux.SO.RCVBUFFORCE }) |o| {
+            _ = linux.setsockopt(f, linux.SOL.SOCKET, o, std.mem.asBytes(&size), @sizeOf(c_int));
+        };
+        const rc = linux.fork();
+        if (linux.errno(rc) != .SUCCESS) return error.Fork;
+        if (rc == 0) {
+            const null_fd: linux.fd_t = @intCast(linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0));
+            _ = linux.dup2(null_fd, 0);
+            _ = linux.dup2(null_fd, 1);
+            _ = linux.dup2(pair[1], 3);
+            _ = linux.close_range(4, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
+            _ = linux.execve(bwrap, z.cmd.argv.ptr, z.cmd.envp.ptr);
+            linux.exit_group(127);
+        }
+        _ = linux.close(pair[1]);
+        z.sock = pair[0];
+        z.pid = @intCast(rc);
+    }
+
+    /// The old zygote ended (its socket refused a request): waits for it and starts another.
+    fn restart(z: *Zygote) !void {
+        if (z.sock >= 0) _ = linux.close(z.sock);
+        z.sock = -1;
+        if (z.pid > 0) {
+            var s: u32 = 0;
+            _ = linux.kill(z.pid, .KILL);
+            _ = linux.waitpid(z.pid, &s, 0);
+            z.pid = 0;
+        }
+        try z.start();
+    }
+
+    /// A program's X: its pidfd and its status pipe.
+    fn request(z: *Zygote, msg: []const u8, fds: []const linux.fd_t) ![2]linux.fd_t {
+        z.mutex.lockUncancelable(z.io);
+        defer z.mutex.unlock(z.io);
+        if (z.sock < 0) try z.restart();
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            if (z.exchange(msg, fds)) |r| return r else |e| switch (e) {
+                error.Refused => return error.SpawnFailed,
+                else => if (tries == 0) z.restart() catch return error.NoSandbox else return error.NoSandbox,
+            }
+        }
+    }
+
+    fn exchange(z: *Zygote, msg: []const u8, fds: []const linux.fd_t) ![2]linux.fd_t {
+        try zygote.sendFds(z.sock, msg, fds);
+        var err: [4]u8 = undefined;
+        var got: [4]linux.fd_t = undefined;
+        var n: usize = 0;
+        const len = try zygote.recvFds(z.sock, &err, &got, &n);
+        if (len != 4) {
+            for (got[0..n]) |f| _ = linux.close(f);
+            return error.Gone;
+        }
+        if (std.mem.readInt(i32, &err, .little) != 0 or n != 2) {
+            for (got[0..n]) |f| _ = linux.close(f);
+            return error.Refused;
+        }
+        return got[0..2].*;
+    }
+};
+
+var zy: Zygote = .{};
+
 /// A started program: its process group and its stdio's descriptors here.
 pub const Child = struct {
-    pid: linux.pid_t = 0,
+    /// The program's init (X): signals for the program go to it.
     pidfd: linux.fd_t = -1,
+    /// X's wait status comes here (4 bytes) when the program has exited.
+    status: linux.fd_t = -1,
     /// stdout, or a pty's master.
     out: linux.fd_t = -1,
     err: linux.fd_t = -1,
@@ -157,12 +244,12 @@ pub const Child = struct {
 
     pub const Tty = struct { cols: u16, rows: u16 };
 
-    /// Starts `cmd` with pipes, or with a pty of `tty`'s size. ExecFailed:
-    /// bwrap did not start.
-    pub fn spawn(cmd: Command, tty: ?Tty) !Child {
+    /// Starts `prog` with pipes, or with a pty of `tty`'s size. NoSandbox:
+    /// the zygote is not running and cannot be started again.
+    pub fn spawn(a: std.mem.Allocator, prog: Program, tty: ?Tty) !Child {
         var c: Child = .{ .tty = tty != null };
         errdefer c.close();
-        // The child's ends, closed here after the fork.
+        // The program's ends, closed here once the zygote has its own copies.
         var ends: [3]linux.fd_t = @splat(-1);
         defer for (ends) |fd| if (fd >= 0) {
             _ = linux.close(fd);
@@ -190,54 +277,32 @@ pub const Child = struct {
                 _ = try sys(linux.fcntl(mine, linux.F.SETFL, @as(u32, @bitCast(linux.O{ .NONBLOCK = true }))));
             }
         }
-        // The child writes its errno here if bwrap does not start.
-        var report: [2]linux.fd_t = undefined;
-        _ = try sys(linux.pipe2(&report, .{ .CLOEXEC = true }));
-        defer _ = linux.close(report[0]);
-        const stdio: [3]linux.fd_t = if (tty != null) @splat(ends[0]) else ends;
-        const rc = linux.fork();
-        if (linux.errno(rc) != .SUCCESS) {
-            _ = linux.close(report[1]);
-            return error.Fork;
-        }
-        if (rc == 0) child(stdio, tty != null, report[1], cmd.argv.ptr, cmd.envp.ptr);
-        _ = linux.close(report[1]);
-        c.pid = @intCast(rc);
-        var e: i32 = 0;
-        if (linux.read(report[0], std.mem.asBytes(&e), 4) == 4) {
-            var s: u32 = 0;
-            _ = linux.waitpid(c.pid, &s, 0);
-            c.pid = 0;
-            return error.ExecFailed;
-        }
-        c.pidfd = @intCast(try sys(linux.pidfd_open(c.pid, 0)));
+        const dir = workDir(prog.cwd);
+        var env: std.ArrayList([]const u8) = .empty;
+        var it = prog.env.map.iterator();
+        while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "PWD")) try env.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }));
+        try env.append(a, try std.fmt.allocPrint(a, "PWD={s}", .{dir}));
+        const msg = try zygote.encode(a, tty != null, dir, prog.argv, env.items);
+        const got = try zy.request(msg, if (tty != null) ends[0..1] else &ends);
+        c.pidfd = got[0];
+        c.status = got[1];
         return c;
     }
 
-    /// After fork: system calls only (other threads held locks at the fork).
-    fn child(stdio: [3]linux.fd_t, tty: bool, report: linux.fd_t, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) noreturn {
-        // Its own session and process group (signals go to the group), and the pty as its terminal.
-        _ = linux.setsid();
-        if (tty) _ = linux.ioctl(stdio[0], linux.T.IOCSCTTY, 0);
-        for (stdio, 0..) |fd, i| _ = linux.dup2(fd, @intCast(i));
-        const ign: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
-        for (ignored) |sig| _ = linux.sigaction(sig, &ign, null);
-        const none = linux.sigemptyset();
-        _ = linux.sigprocmask(linux.SIG.SETMASK, &none, null);
-        // The thread that forked waits for it: its end is kwnode's.
-        _ = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.KILL), 0, 0, 0);
-        // No descriptor of kwnode's (other sessions' sockets) reaches the sandbox.
-        _ = linux.close_range(3, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = true });
-        // The usual soft limit, not kwnode's raised one (select() breaks past 1024).
-        _ = linux.setrlimit(.NOFILE, &program_nofile);
-        const e: i32 = @intFromEnum(linux.errno(linux.execve(bwrap, argv, envp)));
-        _ = linux.write(report, std.mem.asBytes(&e), 4);
-        linux.exit_group(127);
+    /// To the program's process group (through its init; SIGKILL ends its whole namespace).
+    pub fn signal(c: *Child, sig: linux.SIG) void {
+        if (c.pidfd >= 0) _ = linux.pidfd_send_signal(c.pidfd, sig, null, 0);
     }
 
-    /// To the process group (the sandbox's outer bwrap ignores all but SIGKILL and SIGSTOP).
-    pub fn signal(c: *Child, sig: linux.SIG) void {
-        if (c.pid > 0) _ = linux.kill(-c.pid, sig);
+    /// The program's wait status, once `status` is readable: X's, which
+    /// exits with the program's (128+N for signal N), or SIGKILL if the
+    /// zygote went away first.
+    pub fn reap(c: *Child) u32 {
+        var s: u32 = 0;
+        const n = linux.read(c.status, std.mem.asBytes(&s), 4);
+        _ = linux.close(c.status);
+        c.status = -1;
+        return if (n == 4) s else @intFromEnum(linux.SIG.KILL);
     }
 
     /// A pty's new size (nothing without one).
@@ -254,14 +319,10 @@ pub const Child = struct {
         c.in = -1;
     }
 
-    /// Kills what is left of the process group and closes every descriptor.
+    /// Kills what is left of the program's namespace and closes every descriptor.
     pub fn close(c: *Child) void {
-        if (c.pid > 0) {
-            var s: u32 = 0;
-            _ = linux.kill(-c.pid, .KILL);
-            _ = linux.waitpid(c.pid, &s, 0);
-        }
-        for ([_]linux.fd_t{ c.pidfd, c.out, c.err, if (c.tty) -1 else c.in }) |fd| if (fd >= 0) {
+        if (c.status >= 0) c.signal(.KILL);
+        for ([_]linux.fd_t{ c.pidfd, c.status, c.out, c.err, if (c.tty) -1 else c.in }) |fd| if (fd >= 0) {
             _ = linux.close(fd);
         };
     }
@@ -285,36 +346,17 @@ test "kwuser's ids from /etc/passwd" {
     try std.testing.expectEqual(null, passwdIds("kwuser:x:abc:1\n", "kwuser"));
 }
 
-test "the guest's environment reaches only the program, after setpriv" {
+test "the zygote's bwrap: no environment, nothing of a guest's" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var env: std.json.ArrayHashMap([]const u8) = .{};
-    try env.map.put(a, "LD_PRELOAD", "/kw/evil.so");
-    try env.map.put(a, "PWD", "/elsewhere");
-    try env.map.put(a, "A", "x=y");
-    const cmd = try command(a, .{ .argv = &.{ "make", "-j8" }, .env = &env, .cwd = "/kw/src" });
-    // bwrap and setpriv run as root: with no environment at all.
+    const cmd = try zygoteCommand(arena_state.allocator(), "/usr/local/bin/kwnode");
     try std.testing.expectEqual(0, cmd.envp.len);
-    var args: std.ArrayList([]const u8) = .empty;
-    for (cmd.argv) |p| try args.append(a, std.mem.span(p.?));
-    const items = args.items;
-    const at_env = for (items, 0..) |s, i| {
-        if (std.mem.eql(u8, s, env_bin)) break i;
-    } else return error.NoEnv;
-    // setpriv comes before env, every variable after it.
-    const at_setpriv = for (items, 0..) |s, i| {
-        if (std.mem.eql(u8, s, setpriv)) break i;
-    } else return error.NoSetpriv;
-    try std.testing.expect(at_setpriv < at_env);
-    for (items[0..at_env]) |s| try std.testing.expect(std.mem.indexOf(u8, s, "evil") == null);
-    try std.testing.expectEqualStrings("-i", items[at_env + 1]);
-    try std.testing.expectEqualStrings("--", items[at_env + 3]);
-    const rest = items[at_env + 4 ..];
-    try std.testing.expectEqualStrings("LD_PRELOAD=/kw/evil.so", rest[0]);
-    try std.testing.expectEqualStrings("A=x=y", rest[1]);
-    try std.testing.expectEqualStrings("PWD=/kw/src", rest[2]);
-    try std.testing.expectEqualStrings("make", rest[3]);
-    try std.testing.expectEqualStrings("-j8", rest[4]);
-    try std.testing.expectEqual(5, rest.len);
+    var saw_zygote = false;
+    for (cmd.argv) |p| {
+        const s = std.mem.span(p.?);
+        if (std.mem.eql(u8, s, zygote.flag)) saw_zygote = true;
+        // It must outlive the thread that started it: its end is the socket's.
+        try std.testing.expect(!std.mem.eql(u8, s, "--die-with-parent"));
+    }
+    try std.testing.expect(saw_zygote);
 }
