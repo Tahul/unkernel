@@ -29,7 +29,8 @@ import "@wterm/dom/src/terminal.css";
 import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
-import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, nodeHost, swapCmdline, vkAdapterBlocker } from "./config.ts";
+import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, VK_DISTROS, dataSizeCap, swapCmdline, vkAdapterBlocker } from "./config.ts";
+import { nodeHost, probeNodes, redactTokens, routeNodes, type NodeFound } from "./nodes.ts";
 import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
@@ -49,13 +50,14 @@ import { dropLegacyScope } from "./sw.ts";
 import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts";
 import { createTerminals, ctrlCInterrupts, pasteText, setTermFont, termText, TERM_OPTIONS } from "./wterms.ts";
 import { attachWayland, waylandApi } from "./wayland.ts";
+import { appsApi, openAppWindow } from "./kwapps.ts";
 import { attachTailscale, onTailscaleEvent, tailscaleCheck, tailscaleSpec } from "./tailscale.ts";
 import { attachSerial } from "./serial.ts";
 import { attachBluetooth } from "./bluetooth.ts";
 import { attachUsb } from "./usb.ts";
 import { cameraIn, micIn, soundOut } from "./media.ts";
 import {
-	BootError, ConsoleRouter, KernelInstance, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
+	BootError, ConsoleRouter, KernelInstance, KwNode, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
 	type BlockDevice, type DataDiskBackend, type DistroDisk, type BootProgress, type DiskSpec, type DiskState, type DownloadProgress, type Kernel, type KernelHandle, type KernelSnapshot, type SnapshotHoldDecision,
 	type CameraColour, type GlStats, type VirglTotals,
 } from "./sdk.ts";
@@ -1535,6 +1537,10 @@ export function start(): void {
 	 * one gets a new device), as the GL row's context loss.
 	 */
 	function showVk(vm: KernelHandle) {
+		if (cfg.vkNode) {
+			ui.check("vk", "Guest Vulkan", "pass", `kwnode ${cfg.vkNode}'s GPU`, "a resource machine renders it (Settings, Machine; the Kernel log has its renderer)");
+			return;
+		}
 		if (!cfg.vk) {
 			if (cfg.vkWhy) ui.check("vk", "Guest Vulkan", cfg.vkAsked ? "warn" : "info", "off", cfg.vkWhy);
 			return;
@@ -1612,6 +1618,10 @@ export function start(): void {
 	 * and the device's counters (gpuFrames).
 	 */
 	function showGl(vm: KernelHandle) {
+		if (cfg.glNode && !cfg.gl) {
+			ui.check("gl", "Guest GL", "pass", `kwnode ${cfg.glNode}'s GPU`, "a resource machine renders it, on the vtest link (no virtio-gpu device; Settings, Machine)");
+			return;
+		}
 		if (!cfg.gl) {
 			if (cfg.glWhy) ui.check("gl", "Guest GL", cfg.glAsked && !glOwn ? "warn" : "info", "off", cfg.glWhy);
 			return;
@@ -1742,6 +1752,26 @@ export function start(): void {
 			`(${d("waitsAhead")} ahead of the GPU), ${d("parks")} parked (longest so far ${r.parkMaxMs.toFixed(1)} ms)`;
 	}
 
+	/**
+	 * The resource machines as the probe found them (nodes.ts): those that did
+	 * not answer leave this boot, and guest Vulkan and GL go to the first
+	 * ticked machine offering each, else stay this browser's (config.ts made
+	 * them so). Before kw.gl=1 and the devices are fixed.
+	 */
+	function routeNodeGpu(found: NodeFound[]) {
+		const r = routeNodes(cfg.nodes, found, {
+			vk: cfg.vkParam && VK_DISTROS.includes(cfg.guest),
+			gl: cfg.glParam && GL_DISTROS.includes(cfg.guest),
+		});
+		for (const why of r.whys) ui.hostLog(`[host] kwnode ${why}: not used this boot`);
+		const whys = [...(cfg.nodeWhy ? [cfg.nodeWhy] : []), ...r.whys.map((w) => `${w} (not used this boot)`)];
+		Object.assign(cfg, { nodes: r.nodes, nodeWhy: whys.length ? whys.join("; ") : null, vkNode: r.vkNode, glNode: r.glNode });
+		if (r.vkNode) Object.assign(cfg, { vk: false, vkWhy: null });
+		if (r.glNode) Object.assign(cfg, { gl: false, gpu: false, glWhy: null });
+		const gpuAsked = cfg.nodes.some((n) => n.gpu);
+		if (gpuAsked) ui.hostLog(`[host] kwnode: guest Vulkan on ${r.vkNode ? `kwnode ${r.vkNode}'s GPU` : "this browser"}, guest GL on ${r.glNode ? `kwnode ${r.glNode}'s GPU` : "this browser"}`);
+	}
+
 	// --- boot --------------------------------------------------------------------
 	async function boot() {
 		await claimDisk(); // the data disk open in another tab: asked first (and maybe waits here)
@@ -1767,6 +1797,8 @@ export function start(): void {
 		// Tailscale: its module loads while the kernel downloads (null: off, blocked, or it did not load).
 		if (cfg.tailscaleWhy) ui.hostLog(`[host] tailscale: off this boot: ${cfg.tailscaleWhy}`);
 		const tailscaleLoading = tailscaleSpec(cfg, (m) => { console.log(m); ui.hostLog(m); });
+		// The resource machines' offers, read while the kernel downloads (routeNodeGpu()).
+		const nodesFound = cfg.nodes.length ? probeNodes(cfg.nodes, KwNode.connect) : null;
 		// The image to boot (worker mode: the worker opens it from its URL).
 		if (cfg.distroWhy) {
 			warn(cfg.distroWhy);
@@ -1842,7 +1874,9 @@ export function start(): void {
 		if (!cfg.append && bundle.cmdline) cfg.cmdline = cfg.root ? `${bundle.cmdline} kw.root=${cfg.root}` : bundle.cmdline;
 		// Guest GL: the guest's shells point Mesa at virgl, at the vtest link where there is no
 		// /dev/dri render node (kw-gl.sh in the base's kw layer).
-		if (cfg.gl) cfg.cmdline += " kw.gl=1";
+		// With a resource machine's GPU the vtest link is the node's (no GL renderer here).
+		if (nodesFound) routeNodeGpu(await nodesFound);
+		if (cfg.gl || cfg.glNode) cfg.cmdline += " kw.gl=1";
 		// The Wayland desktop: with kwshm the page listens for wland's relay (attachWayland()), and
 		// kw.wayland=1 has the guest start the relay at boot, which dials only when an app connects,
 		// and give its shells the session (wland --boot and kw-wayland.sh in the base's kw layer).
@@ -1944,6 +1978,8 @@ export function start(): void {
 			usb: true,
 			// Resource machines (Settings, Machine: config.ts node=): their cores after this load's CPUs, their memory as swap, a GPU.
 			...(cfg.nodes.length ? { nodes: cfg.nodes } : {}),
+			// The guest's kwapp: a native program on a resource machine's GPU, in a window (kwapps.ts).
+			onApp: openAppWindow,
 		};
 		// The network: Wisp (net.ts), as a spec in worker mode or with the Tailscale node (which runs on
 		// this thread in both modes; the SDK bridges its packets to the worker), else a NetStack here.
@@ -2040,7 +2076,7 @@ export function start(): void {
 			const be = e instanceof BootError ? e : undefined;
 			// The resource machine refused or is unreachable: not a reason to try one CPU (it would fail the same way).
 			if ((e as Error)?.name === "KwNodeError") {
-				const why = `resource machine: ${(e as Error).message.replace(/#token=[^\s)]*/g, "#token=…")} (Settings, Machine)`;
+				const why = `resource machine: ${redactTokens((e as Error).message)} (Settings, Machine)`;
 				throw tag(new Error(why), "boot", "boot");
 			}
 			// A default worker that could not start (its JSPI, the module): the page's thread, one CPU.
@@ -2088,6 +2124,7 @@ export function start(): void {
 		// Wayland apps (wayland.ts): wland's relay connects to vsock port 1023 when the guest's first Wayland app starts.
 		const stopWayland = attachWayland(vm, (l) => ui.hostLog(l));
 		KW.wayland = waylandApi;
+		KW.apps = appsApi;
 		// The guest's open and xdg-open (open.ts): its URLs, in the preview or a
 		// new tab once the user confirms. Added once the kernel runs rather than
 		// as createKernel's commands: spawn() and exec() (the windows, the demos)
@@ -2127,7 +2164,8 @@ export function start(): void {
 		if (cfg.node) {
 			const list = cfg.nodes.map((n) => `${nodeHost(n.url)} (${n.cores === 0 ? "no cores" : n.cores === undefined ? "all free cores" : `${n.cores} cores`}${n.gpu ? ", GPU" : ""})`).join(", ");
 			const got = vm.stats().cpus - cfg.cpus;
-			ui.check("node", "Resource machines", cfg.nodes.length && !cfg.nodeWhy ? "pass" : "warn", cfg.nodes.length ? `${list}; ${got > 0 ? `CPUs ${cfg.cpus}-${cfg.cpus + got - 1}` : "no remote CPUs"}` : "not used",
+			const gpu = cfg.nodes.some((n) => n.gpu) ? `; GPU: ${cfg.vkNode || cfg.glNode ? [cfg.vkNode && `Vulkan on ${cfg.vkNode}`, cfg.glNode && `GL on ${cfg.glNode}`].filter(Boolean).join(", ") : "none offered, this browser renders"}` : "";
+			ui.check("node", "Resource machines", cfg.nodes.length && !cfg.nodeWhy ? "pass" : "warn", cfg.nodes.length ? `${list}; ${got > 0 ? `CPUs ${cfg.cpus}-${cfg.cpus + got - 1}` : "no remote CPUs"}${gpu}` : "not used",
 				cfg.nodeWhy ?? "their cores after this page's CPUs, in order (isolated: taskset -c N runs work there), their memory as swap; the Kernel log has each lease");
 		}
 		const booted = vm;

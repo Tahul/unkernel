@@ -151,8 +151,8 @@ export function DisplayPanel(props: PopoverProps) {
 					{vk && <><div role="separator" className="border-t border-ink/10" /><VkSection st={st} vk={vk} /></>}
 					{(!gl || !vk) && (
 						<div className="flex flex-col pt-0.5 pb-1.5">
-							{!gl && <RendererNote id="tb-display-gl" name="Guest GL" on={cfg.gl} why={cfg.glWhy} idle={st.gpu ? "loads on the first GL program" : null} />}
-							{!vk && <RendererNote id="tb-display-vk" name="Vulkan" on={cfg.vk} why={cfg.vkWhy} idle={st.vk ? "loads on the first Vulkan program" : null} />}
+							{!gl && <RendererNote id="tb-display-gl" name="Guest GL" on={cfg.gl || !!cfg.glNode} why={cfg.glWhy} idle={cfg.glNode ? `on kwnode ${cfg.glNode}'s GPU` : st.gpu ? "loads on the first GL program" : null} />}
+							{!vk && <RendererNote id="tb-display-vk" name="Vulkan" on={cfg.vk || !!cfg.vkNode} why={cfg.vkWhy} idle={cfg.vkNode ? `on kwnode ${cfg.vkNode}'s GPU` : st.vk ? "loads on the first Vulkan program" : null} />}
 						</div>
 					)}
 				</>

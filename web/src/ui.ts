@@ -8,7 +8,8 @@
 // The system apps' windows (Settings, System) are sysapps.ts's.
 import { flushSync } from "react-dom";
 import { RESUME_AUTO, RESUME_BY_HAND, RESUME_FRESH, allowLeave, resumeAskedFor, resumeRequestKind, type ResumeRequest } from "./autosuspend.ts";
-import { DATA_SIZE_DEFAULT, DEFAULT_CMDLINE, DEFAULT_DISTRO, SETTING_NAMES, formatNodes, glDefault, parseNodes, saveSettings, swapDefault, type Config } from "./config.ts";
+import { DATA_SIZE_DEFAULT, DEFAULT_CMDLINE, DEFAULT_DISTRO, SAVED_ONLY, SETTING_NAMES, glDefault, saveSettings, swapDefault, type Config } from "./config.ts";
+import { formatNodes, parseNodes } from "./nodes.ts";
 import { KW, type KWError } from "./kw.ts";
 import { store } from "./prefs.ts";
 import { initStore, isRunning, isUp, phase, type Ask, type PadLayout, type CheckResult, type Options, type Phase, type State, type SuspendStep, type UiState } from "./store.ts";
@@ -716,7 +717,7 @@ export function createUi(cfg: Config) {
 		rebooting = true;
 		// Save the options and load the URL without settings (the URL's applied to
 		// one load, and are saved with the rest now). Where localStorage refuses,
-		// the URL carries them instead.
+		// the URL carries them instead, but for SAVED_ONLY's (node=: its tokens).
 		const next = nextSettings();
 		// A Tailscale auth key typed in Settings: next to the settings, never in them or the URL, and only
 		// with Tailscale on, for the server chosen (a saved one goes when it is off or the server changes; tailscale.ts).
@@ -725,7 +726,7 @@ export function createUi(cfg: Config) {
 		rebootTailscale({ on: o.tailscale === "on" && o.net !== "off", server: o.tsserver, authKey: o.tsauthkey.trim(), exitNode: o.tsexit });
 		const u = new URL(location.href);
 		for (const k of SETTING_NAMES) u.searchParams.delete(k);
-		if (!saveSettings(next)) for (const [k, v] of Object.entries(next)) u.searchParams.set(k, v);
+		if (!saveSettings(next)) for (const [k, v] of Object.entries(next)) if (!SAVED_ONLY.includes(k)) u.searchParams.set(k, v);
 		const go = () => {
 			// A boot from scratch: not the resume a background suspend asked for (setResumeRequest()), nor the one a
 			// plain load does (boot.ts: a saved session is kept, or with a data disk asked about), and no question on leaving.

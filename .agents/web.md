@@ -2120,6 +2120,66 @@ other options.
   desktop Chrome, in Firefox and on iOS. Desktop Safari and Android: not
   tried.
 
+## Resource machines
+
+kwnodes (node/README.md) whose cores, memory and GPU the guest uses: the
+saved-only `node=` setting (config.ts header; Settings, Machine,
+`ResourceMachines` in Options.tsx), one `URL [CORES] [gpu]` per line,
+passed as the SDK's `createKernel({ nodes })`. nodes.ts holds the setting's
+format, the probe and the routing (web/test/nodes.test.ts).
+
+- Saved only: a URL's `node=` is ignored and Reboot never puts it in the
+  URL (`SAVED_ONLY`), so a link cannot send the guest's memory elsewhere
+  and the tokens stay out of history. A row shows the URL without its
+  token and the token in a password field of its own (a URL pasted with
+  `#token=` fills it); every other place (row errors, `cfg.nodeWhy`, the
+  "Resource machines" check, the log, boot errors) shows only the host
+  (`nodeHost()`, `redactTokens()`).
+- A row whose URL the page cannot use (`nodeBlocker()`: not a URL, not
+  ws(s), ws:// from https) says why under it and is skipped at boot; a
+  blank row is not saved. Cores need 2 or more CPUs (the SMP kernel):
+  with one, only the GPUs are used, and `cfg.nodeWhy` says so.
+- The probe: while the kernel downloads, `probeNodes()` reads every
+  machine's offer at once, each on a connection closed at once (3 s,
+  `PROBE_MS`). A machine that does not answer or refuses is left out of
+  the boot (`cfg.nodeWhy`, the log), rather than costing the SDK its
+  10 s connect timeout twice, one machine after the other. From the Mac
+  (2026-12-07): ipseity 88 ms, power-gpu 32 ms, a refused port at once,
+  an address that never answers the full 3 s (it holds the boot that
+  long, unless the kernel download takes longer).
+- GPU: `routeNodes()` gives guest Vulkan (GL) to the first ticked machine
+  whose offer has it, where the guest wants it (on, a distro with the
+  driver; this browser's WebGPU or WebGL2 does not matter), as the SDK
+  does: `cfg.vkNode` and `cfg.glNode` name it, and the page's own
+  renderer of that kind is off (`vk`; `gl` and `gpu`); boot.ts adds
+  `kw.gl=1` for the vtest link. What no ticked machine offers stays this
+  browser's. Decided before `kw.gl=1` and the devices, so before the
+  guest's first Vulkan or GL use. The Guest Vulkan and GL checks, the
+  Display applet and the launcher (`needs.vk`) count a machine's renderer.
+  Wayland external buffers resolve to the node's encoded frames
+  (`vm.nodeFrames`, decoded with WebCodecs) where it sends them, else the
+  ICD presents by readback.
+- No auto-suspend with a machine (no snapshots with remote CPUs).
+- Measured (2026-12-07, headless Chromium on the Mac, Vite dev server):
+  ipseity (no GPU) ticked GPU, with an unreachable machine: the page
+  renders both, the unreachable one is left out at once; power-gpu ticked:
+  Vulkan and GL on power-gpu, `kw.gl=1`, no virtio-gpu device; no token
+  in the page's text or Copy diagnostics.
+
+## Native GPU apps
+
+The guest's `kwapp CMD` (node/README.md, Native GPU apps) opens a window
+per app (kwapps.ts, createKernel's `onApp`): a canvas drawn in a
+VideoDecoder's output callback; keys as X keysym names of the US layout's
+keys, the pointer and buttons at the stream's coordinates, wheel deltas
+summed into X scroll clicks (100 px or 3 lines a click, so a trackpad
+scrolls as a mouse does); losing the focus or the pointer
+(`pointercancel`) releases what is held. Decoded frames are matched to
+their sends in order (a frame the decoder never outputs is dropped at the
+next output, so nothing grows). A decoder that fails says so over the
+picture. The stats show frames queued in the decoder. KW.apps lists the
+windows' numbers.
+
 ## Suspend and resume
 
 Suspend (Ctrl-A z, the Control Center's `#tb-suspend`, the top bar's mark

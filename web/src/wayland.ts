@@ -110,7 +110,8 @@ export function attachWayland(vm: KernelHandle, log: (line: string) => void): ((
 		loading = true;
 		pending = first;
 		const gpu = KW.config.wlGpu ? vm.gl?.gpu : undefined;
-		const vk = KW.config.wlGpu ? vm.vk : undefined;
+		// guest Vulkan's renderer here, or a resource machine's (its frames, decoded here)
+		const vk = KW.config.wlGpu ? vm.vk ?? vm.nodeFrames : undefined;
 		const what = [gpu && "GPU buffers by resource: guest GL's renderer", vk && "external buffers: guest Vulkan's renderer"].filter(Boolean).join("; ");
 		log(`[host] wayland: the relay connected (vsock port ${WAYLAND_PORT}); loading wland${what ? ` (${what})` : ""}`);
 		const [W, { default: wasm }, km] = await Promise.all([import("wland/client"), import("wland/wland.wasm?url"), initialKeymap(log)]);

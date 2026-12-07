@@ -143,7 +143,7 @@ export function handleSource(vm: KernelHandle): HandleSource<ShmFile> {
  * Each resolver is there only with its source: their presence is what wland
  * offers apps (linux-dmabuf, wland_external_buffer_manager_v1).
  */
-export function gpuSource(gpu: NonNullable<KernelHandle["gl"]>["gpu"] | undefined, vk: KernelHandle["vk"] | undefined, log: (line: string) => void): GpuSource<ImageBitmap> | undefined {
+export function gpuSource(gpu: NonNullable<KernelHandle["gl"]>["gpu"] | undefined, vk: Pick<NonNullable<KernelHandle["vk"]>, "externalImage"> | undefined, log: (line: string) => void): GpuSource<ImageBitmap> | undefined {
 	if (!gpu && !vk) return undefined;
 	let offsetSaid = false;
 	const started = new WeakMap<ImageBitmap, [number, "gpuDrawMs" | "extDrawMs"]>();

@@ -13,6 +13,8 @@ import { webPlatform } from "../../js/web/platform.ts";
 import { glUrl, kernelSmpUrl, kernelUrl, vkShaderUrl } from "virtual:unkernel-kernel";
 
 export * from "../../js/core/index.ts";
+// The resource machines' offers before the boot (nodes.ts probeNodes()).
+export { KwNode } from "../../js/core/kwnode.ts";
 export { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "../../js/web/memory.ts";
 export { DATA_DISK_NAME, DataDiskSpaceError, dataDiskInfo, fenceDataDisk, importDataDisk, openDataDisk, openDistroDisk, resetDataDisk } from "../../js/web/disk.ts";
 export type { DataDiskBackend, DataDiskInfo } from "../../js/web/disk.ts";

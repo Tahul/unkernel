@@ -29,7 +29,8 @@
 // values nextSettings() reads.
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { AUTO_SUSPEND_CHOICES, autoSuspendLabel } from "../autosuspend.ts";
-import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, formatNodes, GL_DISTROS, parseNodes, VK_DISTROS, type NodeEntry, ZRAM_AUTO_MAX_MIB, swapDefault, swapFileMiB } from "../config.ts";
+import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, GL_DISTROS, VK_DISTROS, ZRAM_AUTO_MAX_MIB, swapDefault, swapFileMiB } from "../config.ts";
+import { formatNodes, joinNodeUrl, nodeBlocker, parseNodes, splitNodeUrl, type NodeEntry } from "../nodes.ts";
 import { capitalize } from "../format.ts";
 import { KW } from "../kw.ts";
 import { useStore, type Options as Opts } from "../store.ts";
@@ -267,9 +268,11 @@ export function MachineOptions() {
 }
 
 /**
- * Resource machines (node=, config.ts): kwnodes, each a URL, how many of its cores (empty: all it has free)
- * and whether its GPU renders guest Vulkan (and answers nvidia-smi) instead of this browser.
+ * Resource machines (node=, nodes.ts): kwnodes, each a URL, its token, how many of its cores (empty: all it has
+ * free) and whether its GPU renders guest Vulkan and GL (and answers nvidia-smi) instead of this browser.
+ * The token is a masked field of its own: a URL typed or pasted with #token= gives it its token.
  * The rows are this component's (a new one is blank until its URL is typed); each change is the store's node option.
+ * A URL the page cannot use (nodeBlocker()) says why under its row: the boot skips it.
  */
 function ResourceMachines() {
 	const cfg = KW.config;
@@ -284,25 +287,38 @@ function ResourceMachines() {
 	return (
 		<fieldset className="flex flex-col gap-1.5" aria-describedby="opt-node-note">
 			<legend className="mb-1.5 text-[11.5px] text-faint">Resource machines</legend>
-			{rows.map((r, i) => (
-				<div key={i} className="grid grid-cols-[minmax(0,1fr)_5.5rem_auto_auto] items-center gap-x-2">
-					<input id={`opt-node-${i}`} aria-label={`Resource machine ${i + 1}`} type="text" inputMode="url" autoCapitalize="off" autoComplete="off" spellCheck={false}
-						placeholder="ws://host:7443/#token=…" value={r.url} onChange={(e) => edit(i, { url: e.target.value })} onKeyDown={enter} className={field} />
-					<input id={`opt-node-cores-${i}`} aria-label={`Cores of resource machine ${i + 1}`} type="text" inputMode="numeric" autoComplete="off"
-						placeholder="all cores" value={r.cores} onChange={(e) => edit(i, { cores: e.target.value.replace(/\D/g, "") })} onKeyDown={enter} className={field} />
-					<label className="flex items-center gap-1.5 text-[12.5px]" title="Its GPU renders guest Vulkan instead of this browser's WebGPU, and its nvidia-smi is the guest's (read-only)">
-						<input id={`opt-node-gpu-${i}`} type="checkbox" checked={r.gpu} onChange={(e) => edit(i, { gpu: e.target.checked })} />
-						GPU
-					</label>
-					<button type="button" className="btn btn-sm" aria-label={`Remove resource machine ${i + 1}`} onClick={() => update(rows.filter((_, j) => j !== i))}>Remove</button>
-				</div>
-			))}
+			{rows.map((r, i) => {
+				const why = r.url.trim() ? nodeBlocker(r.url.trim()) : null;
+				const { url, token } = splitNodeUrl(r.url);
+				const setUrl = (v: string) => {
+					// A pasted URL's token goes to the token field; without a token yet, the URL is kept as typed (a "#token=" in progress).
+					const typed = splitNodeUrl(v);
+					edit(i, { url: typed.token ? joinNodeUrl(typed.url, typed.token) : token ? joinNodeUrl(v, token) : v });
+				};
+				return (
+					<div key={i} className="grid grid-cols-[minmax(0,1fr)_7rem_5.5rem_auto_auto] items-center gap-x-2 gap-y-1">
+						<input id={`opt-node-${i}`} aria-label={`Resource machine ${i + 1}`} type="text" inputMode="url" autoCapitalize="off" autoComplete="off" spellCheck={false}
+							aria-invalid={!!why} aria-describedby={why ? `opt-node-why-${i}` : undefined}
+							placeholder="ws://host:7443/" value={url} onChange={(e) => setUrl(e.target.value)} onKeyDown={enter} className={field} />
+						<input id={`opt-node-token-${i}`} aria-label={`Token of resource machine ${i + 1}`} type="password" autoComplete="off" spellCheck={false}
+							placeholder="token" value={token} onChange={(e) => edit(i, { url: joinNodeUrl(url, e.target.value.trim()) })} onKeyDown={enter} className={field} />
+						<input id={`opt-node-cores-${i}`} aria-label={`Cores of resource machine ${i + 1}`} type="text" inputMode="numeric" autoComplete="off"
+							placeholder="all cores" value={r.cores} onChange={(e) => edit(i, { cores: e.target.value.replace(/\D/g, "") })} onKeyDown={enter} className={field} />
+						<label className="flex items-center gap-1.5 text-[12.5px]" title="Its GPU renders guest Vulkan and GL instead of this browser, and its nvidia-smi is the guest's (read-only)">
+							<input id={`opt-node-gpu-${i}`} type="checkbox" checked={r.gpu} onChange={(e) => edit(i, { gpu: e.target.checked })} />
+							GPU
+						</label>
+						<button type="button" className="btn btn-sm" aria-label={`Remove resource machine ${i + 1}`} onClick={() => update(rows.filter((_, j) => j !== i))}>Remove</button>
+						{why && <small id={`opt-node-why-${i}`} className="col-span-5 text-[11.5px] text-err">{why}: not used</small>}
+					</div>
+				);
+			})}
 			<div>
 				<button id="opt-node-add" type="button" className="btn btn-sm" onClick={() => setRows([...rows, { url: "", cores: "", gpu: false }])}>Add a machine</button>
 			</div>
 			<small id="opt-node-note" className={`text-[11.5px] ${cfg.node && cfg.nodeWhy ? "text-err" : "text-faint"}`}>
 				{cfg.node && cfg.nodeWhy ? `This boot: ${cfg.nodeWhy}.`
-					: "kwnodes (node/README.md): their cores as CPUs after these, in order (taskset runs work there), their memory as swap. GPU: the first ticked machine with one renders guest Vulkan instead of this browser, and its nvidia-smi is the guest's. They see what runs there; each one's allow_origins must list this page."}
+					: "kwnodes (node/README.md): their cores as CPUs after these, in order (taskset runs work there), their memory as swap. GPU: the first ticked machine offering each renders guest Vulkan and GL, and its nvidia-smi is the guest's; this browser renders what none offers. A machine that does not answer within 3 s is left out of the boot. They see what runs there; each one's allow_origins must list this page."}
 			</small>
 		</fieldset>
 	);

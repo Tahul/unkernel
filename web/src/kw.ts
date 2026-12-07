@@ -116,6 +116,8 @@ export interface KWGlobal {
 	wm?: import("./wm.ts").Wm;
 	/** The Wayland desktop (wayland.ts), once the kernel runs: its windows, its container, whether wland is loaded. */
 	wayland?: typeof import("./wayland.ts").waylandApi;
+	/** The native GPU apps' windows (kwapps.ts): their numbers. */
+	apps?: typeof import("./kwapps.ts").appsApi;
 	/** The guest preview's Browser window (preview.ts): open(port) opens or focuses it there (false: not a port), close(), and the /vm/ URL of a guest port. */
 	preview?: { open(port?: number | string): boolean; close(): void; url(port: number, path?: string): string };
 	[key: string]: unknown;
