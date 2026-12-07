@@ -34,7 +34,7 @@ import { connectHead } from "./kwnode/head.ts";
 import { attachNodes, type NodeSpec } from "./kwnode/nodes.ts";
 import type { KwNodeReport } from "./kwnode/report.ts";
 import { NodeSwapDisk } from "./kwnode/swap.ts";
-import type { KwNodeTraffic } from "./kwnode.ts";
+import type { KwNode, KwNodeTraffic } from "./kwnode.ts";
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
@@ -1367,7 +1367,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		// The worker attached the swap disks last (after the distro image and the disks), in the leases' order.
 		if (opts.nodeSwap !== false && vm.vsock) {
 			let index = (opts.distro !== undefined ? 1 : 0) + (opts.disks?.length ?? 0);
-			for (const l of wleases) if (l.swapBytes) swapOn(vm, index++, l.swapBytes, wlog);
+			for (const [i, l] of wleases.entries()) if (l.swapBytes) swapOn(vm, index++, l.swapBytes, wlog, wremote[i]!.node);
 		}
 		vm.attachVa(startVa(vaPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu, cameraStore));
 		opts = { ...opts, restore: undefined }; // see the end
@@ -1416,14 +1416,17 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		+ (opts.aslr ? " kw.aslr=1" : "");
 	// The remote CPUs are isolated: only what is pinned there runs there (node/README.md, Remote cores). Their ranges follow each other.
 	const lastRemote = leases.at(-1);
-	const cmdline = lastRemote ? `${baseCmdline} isolcpus=domain,${leases[0]!.first}-${lastRemote.first + lastRemote.cores - 1}` : baseCmdline;
+	// With a node's swap, PID 1 keeps its memory (kw.lock_init): a page of its on a lost node would take the guest down.
+	const nodeSwapped = opts.nodeSwap !== false && leases.some((l) => l.swapBytes);
+	const cmdline = (lastRemote ? `${baseCmdline} isolcpus=domain,${leases[0]!.first}-${lastRemote.first + lastRemote.cores - 1}` : baseCmdline)
+		+ (nodeSwapped ? " kw.lock_init" : "");
 	// Each node's memory as swap: the last disks, in the leases' order (the owner turns them on in worker mode).
-	const swapDisks: { disk: NodeSwapDisk; bytes: number }[] = [];
+	const swapDisks: { disk: NodeSwapDisk; bytes: number; node?: KwNode }[] = [];
 	if (opts.nodeSwap !== false) {
 		// Each on a connection of its own: swap I/O does not wait behind the GPU streams' frames.
 		const withSwap = leases.filter((l) => l.swapBytes).slice(0, Math.max(0, MAX_DEVS - disks.length));
 		for (const [i, r] of (await Promise.allSettled(withSwap.map((l) => NodeSwapDisk.join(l)))).entries()) {
-			if (r.status === "fulfilled") swapDisks.push({ disk: r.value, bytes: withSwap[i]!.swapBytes });
+			if (r.status === "fulfilled") swapDisks.push({ disk: r.value, bytes: withSwap[i]!.swapBytes, node: remotes[leases.indexOf(withSwap[i]!)]?.node });
 			else log(`[host] kwnode: no swap disk: ${(r.reason as Error).message}`);
 		}
 	}
@@ -1590,7 +1593,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		tailscale.attachGuest((script, sig) => instance.exec("sh", ["-c", script], { signal: sig, user: "root" }) as Promise<{ exitCode: number | null; stdout: string; stderr: string }>);
 	instance.attachGl(startGl(glPrep, vsock, log));
 	instance.attachVk(startVk(vkPrep, vsock, log));
-	if (vsock) for (const [i, s] of swapDisks.entries()) swapOn(instance, disks.length + i, s.bytes, log);
+	if (vsock) for (const [i, s] of swapDisks.entries()) swapOn(instance, disks.length + i, s.bytes, log, s.node);
 	if (opts.nodes?.length || head) {
 		nodesAttached = true;
 		attachNodes(instance, opts.nodes ?? [], vsock, { vk: !!vkPrep, gl: !!glPrep }, log, remotes, !!opts.nodeStats, head, opts.onApp);
@@ -1607,9 +1610,27 @@ function closeNodes(remotes: readonly RemoteCores[], swap: readonly { disk: Node
 	for (const s of swap) s.disk.close();
 }
 
-/** A kwnode's swap disk (the guest's disk number `index`): mkswap and swapon through kwtty once the guest answers. */
-function swapOn(vm: { exec: KernelInstance["exec"] }, index: number, bytes: number, log: (msg: string) => void): void {
+/**
+ * A kwnode's swap disk (the guest's disk number `index`): mkswap and swapon
+ * through kwtty once the guest answers. If `node` (the leasing connection)
+ * is lost, swapoff: the pages the node held become poisoned entries (a
+ * process that touches one gets SIGBUS, as hardware memory errors do), and
+ * the kernel stops reading and writing a disk that is gone.
+ */
+function swapOn(vm: { exec: KernelInstance["exec"] }, index: number, bytes: number, log: (msg: string) => void, node?: KwNode): void {
 	const dev = `/dev/wd${String.fromCharCode(97 + index)}`;
+	node?.onLost(async () => {
+		log(`[host] kwnode ${node.offer.name}: lost; swap on ${dev} off, the processes whose pages it held get SIGBUS when they touch them`);
+		// kwtty itself may have had pages there: it dies, and init starts it again.
+		for (let attempt = 1; ; attempt++) {
+			const why = await vm.exec("swapoff", [dev], { user: "root" }).then(
+				(r) => r.exitCode === 0 ? null : String(r.stderr).trim() || `exit ${r.exitCode}`,
+				(e: Error) => e.message);
+			if (why === null) return;
+			if (attempt === 5) return log(`[host] kwnode: swapoff ${dev}: ${why}`);
+			await new Promise((r) => setTimeout(r, 1000 * attempt));
+		}
+	});
 	void vm.exec("sh", ["-c", `[ -e /proc/swaps ] || { echo "the kernel has no CONFIG_SWAP"; exit 3; }; mkswap ${dev} >/dev/null && swapon ${dev} && echo 6 > /proc/sys/vm/page-cluster && { echo false > /sys/kernel/mm/swap/vma_ra_enabled; :; }`], { user: "root" })
 		.then((r) => log(r.exitCode === 0 ? `[host] kwnode: ${Math.round(bytes / 2 ** 20)} MiB of swap on ${dev}` : `[host] kwnode: no swap on ${dev}: ${String(r.stdout).trim() || String(r.stderr).trim() || `exit ${r.exitCode}`}`))
 		.catch((e) => log(`[host] kwnode: no swap on ${dev}: ${(e as Error).message}`));

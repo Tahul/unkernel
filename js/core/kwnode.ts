@@ -344,6 +344,8 @@ export class KwNode {
 	#drain: Promise<void> | null = null;
 	#closed = false;
 	#unhook?: () => void;
+	/** onLost() callbacks. */
+	#lost: ((e: Error) => void)[] = [];
 	/** Traffic (KWNODE_COUNTERS). */
 	#c: Float64Array;
 
@@ -357,6 +359,11 @@ export class KwNode {
 	/** The connection ended (closed here, or lost). */
 	get closed(): boolean {
 		return this.#closed;
+	}
+
+	/** Calls `fn` once if the connection ends other than by close() (the node or the link went away). */
+	onLost(fn: (e: Error) => void): void {
+		if (!this.#closed) this.#lost.push(fn);
 	}
 
 	/** Connects, presents the token, and reads the node's offer. */
@@ -552,10 +559,13 @@ export class KwNode {
 		else w!.resolve(f);
 	}
 
-	#down(e: Error): void {
+	#down(e: Error, lost = true): void {
 		if (this.#closed) return;
 		this.#closed = true;
 		this.#unhook?.();
+		const lostFns = lost ? this.#lost : [];
+		this.#lost = [];
+		for (const fn of lostFns) queueMicrotask(() => fn(e));
 		for (const w of this.#waiters) w.reject(e);
 		this.#waiters = [];
 		for (const w of this.#blkWait.values()) w.reject(e);
@@ -793,7 +803,7 @@ export class KwNode {
 
 	/** Ends the connection (and with it the lease). */
 	close(): void {
-		this.#down(new KwNodeError("closed", 0));
+		this.#down(new KwNodeError("closed", 0), false);
 		this.#ws.close();
 	}
 }

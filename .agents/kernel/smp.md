@@ -292,6 +292,9 @@ times, all resumed in place, and restarted 6 kthreads on 2 CPUs, 21 on 4.
   2026-12-05): the first change after the wake-up came 83-104 ms later on
   average (worst 222 ms) without the IPI, 25-28 ms (worst 51 ms, about one
   round trip) with it.
+- `kw.lock_init` (the SDK sets it with a node's swap): `arch_setup_new_exec()`
+  sets `VM_LOCKED` in PID 1's `mm->def_flags`, so none of its pages goes to a
+  swap that a lost node takes with it (node/README.md, Remote memory).
 - New code: a guest's IC IVAU on one CPU reaches every CPU at its next
   block boundary through kwemu's code epoch; the kernel does nothing
   (kw_emu.h; a64/tier.md, Coherence).

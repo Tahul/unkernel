@@ -185,6 +185,19 @@ addresses directly has to be in the wasm memory. The store is one
 mapping of the node's memory, committed as pages are written; zero and
 discarded pages are given back, and it ends with the lease.
 
+A node lost (2026-12-07, `kill -9` under memory pressure, 4 of 4 guests
+kept running; before: "Attempted to kill init!"): the pages it held are
+gone, and the processes they belonged to get SIGBUS when they touch one,
+as after a hardware memory error. The guest goes on. PID 1 has none
+there: with a node's swap the SDK boots with `kw.lock_init`, and the
+kernel makes PID 1's mappings `VM_LOCKED` from its exec on (a few MiB).
+When the leasing connection ends, the SDK runs `swapoff` on the node's
+disk (again while kwtty, itself maybe hit, comes back): the kernel then
+replaces the swap entries it cannot read with poisoned ones and stops
+using the disk, instead of failing I/O on it for minutes. A node that
+stops answering without closing (no FIN) is only noticed when its
+connection ends.
+
 ## Remote GPU
 
 With `gpu = true` the node relays the guest's Vulkan (vsock port 1018) and

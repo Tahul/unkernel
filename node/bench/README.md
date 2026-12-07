@@ -289,9 +289,10 @@ troughs did not: 2 h does not tell a slow leak there from noise.
 6. **A lost swap takes the guest down** (the SDK's `NodeSwapDisk`, the
    guest kernel): 4 panics and 1 wedged guest in 5 node kills, 1 panic in
    1 partition of 60 s, under memory pressure. node/README.md says the
-   processes whose pages were there go; PID 1 is one of them. Proposed,
-   at least: keep PID 1 (and kwtty) out of remote swap (`mlockall` in
-   the guest's init), or a local swap of higher priority first.
+   processes whose pages were there go; PID 1 is one of them. Fixed
+   (node/README.md, Remote memory): PID 1's memory is locked
+   (`kw.lock_init`) and the SDK turns the lost node's swap off; 4 of 4
+   guests kept running after a node kill under memory pressure.
 7. **power-gpu's `/usr/local/bin/kwapp` is not executable** (mode 644
    since 04:15 UTC): every guest's `kwapp` exits 126 there. Not changed
    here (deployed state): `chmod 755`.

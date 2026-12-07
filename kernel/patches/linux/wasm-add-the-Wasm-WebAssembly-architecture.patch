@@ -248,7 +248,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/irqflags.c              |   10 +
  arch/wasm/kernel/kwemu_stub.c            |   51 +
  arch/wasm/kernel/park.c                  | 1277 ++++++++++++++++++++++
- arch/wasm/kernel/process.c               |  529 +++++++++
+ arch/wasm/kernel/process.c               |  552 ++++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
  arch/wasm/kernel/ptrace.c                |  264 +++++
  arch/wasm/kernel/random.c                |   19 +
@@ -276,7 +276,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 +++
  scripts/Makefile.clang                   |    1 +
- 107 files changed, 11343 insertions(+)
+ 107 files changed, 11366 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -7612,7 +7612,7 @@ diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/process.c
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,552 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Tasks and context switching.
@@ -8090,11 +8090,34 @@ new file mode 100644
 + */
 +#define KW_DTLB_SPAN	SZ_64M
 +
++#ifdef CONFIG_KW_REMOTE_CPUS
++/*
++ * kw.lock_init: the host gives the guest a kwnode's memory as swap. A page
++ * of PID 1's swapped there is gone with the node, and PID 1 then dies of
++ * SIGBUS, taking the guest down; the other processes may die, it must not.
++ * Its mappings are made VM_LOCKED from its exec on (mm->def_flags, as
++ * mlockall(MCL_FUTURE): the stack too, setup_arg_pages() applies them), so
++ * reclaim leaves them in memory. A few MiB: init and its libraries.
++ */
++static bool kw_lock_init __ro_after_init;
++
++static int __init kw_lock_init_param(char *p)
++{
++	kw_lock_init = true;
++	return 0;
++}
++early_param("kw.lock_init", kw_lock_init_param);
++#endif
++
 +void arch_setup_new_exec(void)
 +{
 +	struct mm_struct *mm = current->mm;
 +	unsigned long gap;
 +
++#ifdef CONFIG_KW_REMOTE_CPUS
++	if (kw_lock_init && is_global_init(current))
++		mm->def_flags |= VM_LOCKED;
++#endif
 +	if ((current->flags & PF_RANDOMIZE) || !mm_flags_test(MMF_TOPDOWN, mm))
 +		return;
 +	gap = STACK_TOP - mm->mmap_base;

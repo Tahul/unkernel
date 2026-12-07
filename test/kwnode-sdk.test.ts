@@ -343,6 +343,24 @@ test("KwNode: connect leaves no timer behind; a refused hello leaves no socket",
 	assert.equal(timers(), before);
 });
 
+test("KwNode: onLost fires when the node ends the connection, not after close()", async (t) => {
+	install(fakeNode());
+	t.after(restore);
+	const lost: string[] = [];
+	const a = await KwNode.connect("ws://n/#token=x");
+	a.onLost((e) => lost.push(`a ${e.message}`));
+	const b = await KwNode.connect("ws://n/#token=x");
+	b.onLost(() => lost.push("b"));
+	b.close();
+	FakeSocket.all[0]!.serverClose();
+	await sleep(5);
+	assert.deepEqual(lost, ["a the node closed the connection"]);
+	// Registered after the end: never called.
+	a.onLost(() => lost.push("late"));
+	await sleep(5);
+	assert.equal(lost.length, 1);
+});
+
 test("KwNode streams: a write waits while the socket holds more than the high-water mark", async (t) => {
 	install(fakeNode());
 	t.after(restore);

@@ -65,7 +65,7 @@ loop() {
 mkdir -p /kw/home/root/chaos
 docker --context "$NODE" version >/dev/null 2>&1 || docker context ls >/dev/null 2>&1   # the shim installs docker-cli once
 docker --context "$NODE" pull -q alpine >/dev/null 2>&1
-# Only the node's swap with the hog; none without it (a swapped page of init's on a lost node panics the guest).
+# Only the node's swap with the hog (it measures that swap alone); none without it.
 for s in $(awk 'NR>1 {print $1}' /proc/swaps); do case " $WORK " in *" swap "*) [ "$s" = "/dev/$SWAP" ] && continue;; esac; swapoff "$s"; done
 echo "@@ SWAPS $(awk 'NR>1 {print $1}' /proc/swaps | tr '\n' ' ')"
 for w in $WORK; do
