@@ -105,6 +105,7 @@ struct kw_physical_device {
 	char adapter[128]; /* the WebGPU adapter, for driverInfo */
 	uint64_t max_buffer; /* WebGPU's maxBufferSize */
 	uint32_t ext_token; /* the hello's external.token: the host resolves external buffers (0: it does not) */
+	int ext_frames; /* the hello's external.frames: the host passes each external present's picture on (wsi.c) */
 	uint32_t subgroup_size; /* the hello's subgroupSize (1 without it) */
 };
 struct kw_instance {
@@ -149,7 +150,14 @@ struct kw_memory {
 	uint32_t type;
 	VkDeviceSize size;
 	uint8_t *shadow, *sent;
-	int mapped, touched;
+	int mapped;
+	/* write tracking (icd.c, wt_*): maplen is the shadow's own mapping (0:
+	 * malloc'd); wd the pages that may differ from `sent` (NULL: diff every
+	 * byte); [want_lo, want_hi) what the next flush collects, if want */
+	size_t maplen;
+	uint64_t *wd;
+	int want;
+	uint64_t want_lo, want_hi;
 	struct kw_memory *next, *prev;
 };
 /* byte ranges [lo, hi) of a buffer, sorted, disjoint and not adjacent; past
@@ -267,7 +275,6 @@ struct kw_cmdpool {
 
 #define HANDLE(T, h) ((T *)(uintptr_t)(h))
 
-void kw_flush_writes(struct kw_device *d, struct kw_memory *only);
 void kw_readback(struct kw_device *d, struct kw_memory *only);
 uint32_t kw_create_image_msg(struct kw_device *d, const VkImageCreateInfo *ci);
 /* waits until no submit is held in the ICD (a present must follow them); VK_ERROR_DEVICE_LOST after a loss */

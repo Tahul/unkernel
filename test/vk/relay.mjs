@@ -12,7 +12,20 @@
 // page's errors.
 //
 //   node test/vk/relay.mjs [--port N] [--unix PATH] [--browser BIN] [--log FILE] [--quiet] [--gpu]
-//        [-- CMD ARGS...]
+//        [--frames-port N] [-- CMD ARGS...]
+//
+// --frames-port N (a kwnode's gpu_frames, node/PROTOCOL.md): external
+// present is offered, and each external present is encoded (WebCodecs,
+// H.264 or VP8; the ICD is answered once its picture is queued, and only
+// the newest picture waits for a busy encoder). A client of that port sends
+// `u32 token` to subscribe to a connection's frames (the high 32 bits of its
+// external ids) and gets each frame as `u32 length` then `u32 token, u8 flags
+// (bit 0 key), u32 width, u32 height, u8 n, n bytes of codec string, data`,
+// a key frame first. A client whose socket falls behind (FRAMES_BACKLOG)
+// misses frames up to the next key frame, asked for when it drains;
+// subscribing again also asks for one. The page encodes a connection's
+// frames only while a client wants them: it pauses while every client of
+// the token is behind, and closes the encoder when the last one goes.
 //
 // Default port 10210 (0 picks one; the line "relay: listening on
 // tcp:127.0.0.1:PORT" names it). With `-- CMD ARGS...` it runs the command
@@ -61,6 +74,7 @@ const opt = (name, dflt) => {
 const quiet = args.includes("--quiet");
 const port = Number(opt("--port", "10210"));
 const unixPath = opt("--unix");
+const framesPort = opt("--frames-port");
 const logFile = opt("--log");
 const CHROME_DEFAULT = join(homedir(), ".cache/ms-playwright/chromium-1234/chrome-linux64/chrome");
 /** The flags under which headless Chrome has a WebGPU adapter on this host (SwiftShader's Vulkan). */
@@ -122,6 +136,60 @@ try {
 	throw e;
 }
 const conns = new Map();
+// Encoded external presents (--frames-port): by connection token, for the subscribers.
+const FRAMES = new URLSearchParams(location.search).has("frames");
+const subs = new Map();
+let codecs = null;
+async function pickCodec(w, h) {
+	for (const codec of ["avc1.42E034", "avc1.42E028", "vp8"]) {
+		const c = { codec, width: w, height: h, bitrate: Math.min(40e6, w * h * 24), framerate: 120, latencyMode: "realtime", ...(codec.startsWith("avc1") ? { avc: { format: "annexb" } } : {}) };
+		try { if ((await VideoEncoder.isConfigSupported(c)).supported) return c; } catch {}
+	}
+	return null;
+}
+// A present is answered once its picture (a copy already) is queued to the
+// encoder, not once it is encoded. While a picture waits for the encoder to
+// start on it, a newer one waits here in place of any older (a compositor
+// shows only the newest), and goes when the encoder takes the one before.
+async function encodeFrame(token, bmp) {
+	const s = subs.get(token);
+	if (!s || s.paused) { bmp.close(); return; }
+	if (s.configuring || s.enc?.encodeQueueSize > 0) { s.next?.close(); s.next = bmp; return; }
+	const w = bmp.width & ~1, h = bmp.height & ~1;
+	if (!s.enc || s.w !== w || s.h !== h) {
+		try { s.enc?.close(); } catch {}
+		s.enc = null;
+		s.configuring = true;
+		const cfg = await pickCodec(w, h);
+		s.configuring = false;
+		if (!cfg) { log("relay: no video encoder for " + w + "x" + h); bmp.close(); s.next?.close(); s.next = null; return; }
+		if (subs.get(token) !== s) { bmp.close(); return; } // unsubscribed meanwhile
+		s.w = w; s.h = h; s.key = true; s.codec = cfg.codec;
+		const name = enc.encode(cfg.codec);
+		const e = new VideoEncoder({
+			output: (chunk) => {
+				const b = new Uint8Array(14 + name.length + chunk.byteLength), dv = new DataView(b.buffer);
+				dv.setUint32(0, token, true); b[4] = chunk.type === "key" ? 1 : 0; dv.setUint32(5, w, true); dv.setUint32(9, h, true);
+				b[13] = name.length; b.set(name, 14); chunk.copyTo(b.subarray(14 + name.length));
+				msg(0, 6, b);
+			},
+			error: (err) => { log("relay: encoder: " + err.message); if (s.enc === e) s.enc = null; },
+		});
+		e.ondequeue = () => {
+			if (s.enc !== e || !s.next || e.encodeQueueSize > 0 || s.paused) return;
+			const next = s.next;
+			s.next = null;
+			void encodeFrame(token, next);
+		};
+		e.configure({ ...cfg, width: w, height: h });
+		s.enc = e;
+	}
+	const frame = new VideoFrame(bmp, { timestamp: (s.ts += 8333), visibleRect: { x: 0, y: 0, width: w, height: h } });
+	bmp.close();
+	s.enc.encode(frame, { keyFrame: s.key });
+	s.key = false;
+	frame.close();
+}
 let loaded = { gen: null, renderer: null, error: null };
 async function renderer(gen) {
 	if (loaded.gen === gen && (loaded.renderer || loaded.error)) return loaded;
@@ -133,7 +201,8 @@ async function renderer(gen) {
 		let shaders;
 		try { shaders = await shaderMod.loadVkShader(new URL("/kwvk-naga.wasm?g=" + gen, location.href)); }
 		catch (e) { throw new Error("loadVkShader(kwvk-naga.wasm): " + (e?.message ?? e)); }
-		loaded.renderer = new hostMod.VkRenderer({ device, adapter, shaders, log: (l) => log("vk: " + l) });
+		loaded.renderer = new hostMod.VkRenderer({ device, adapter, shaders, log: (l) => log("vk: " + l),
+			external: FRAMES, ...(FRAMES ? { onExternalPresent: encodeFrame } : {}) });
 		log("relay: renderer loaded (generation " + gen + ")");
 	} catch (e) {
 		loaded.error = e?.message ?? String(e);
@@ -146,6 +215,24 @@ let chain = Promise.resolve();
 ws.addEventListener("message", (ev) => {
 	const b = new Uint8Array(ev.data);
 	const id = new DataView(b.buffer).getUint32(0, true), kind = b[4], payload = b.subarray(5);
+	if (kind >= 7 && kind <= 9) {
+		const token = new DataView(payload.buffer, payload.byteOffset).getUint32(0, true);
+		const s = subs.get(token);
+		if (kind === 7) {
+			// a client for a connection's frames, or one caught up: go on with a key frame
+			if (s) { s.key = true; s.paused = false; }
+			else subs.set(token, { enc: null, w: 0, h: 0, key: true, ts: 0, next: null, configuring: false, paused: false });
+		} else if (s && kind === 8) {
+			s.paused = true;
+			s.next?.close();
+			s.next = null;
+		} else if (s) {
+			subs.delete(token);
+			s.next?.close();
+			try { s.enc?.close(); } catch {}
+		}
+		return;
+	}
 	chain = chain.then(async () => {
 		if (kind === 0) {
 			const r = await renderer(dec.decode(payload));
@@ -199,7 +286,10 @@ function serveSource(res, rel) {
 
 // One WebSocket, many connections: [u32 id][u8 kind][payload]. Kinds: 0
 // open (payload: the generation), 1 data, 2 close, 3 log (page to Node), 4
-// ready (the device, JSON), 5 no device.
+// ready (the device, JSON), 5 no device, 6 an encoded frame (page to Node,
+// as the frames port sends it); Node to page, each with a u32 token: 7
+// subscribe or resume (a key frame next), 8 pause (every client of the
+// token is behind), 9 unsubscribe (its last client went: the encoder goes).
 let page = null;
 const toPage = [];
 let resolveReady, rejectReady;
@@ -246,6 +336,25 @@ server.on("upgrade", (req, socket, head) => {
 			sockets.delete(id);
 		} else if (kind === 3) say(payload.toString());
 		else if (kind === 4) resolveReady(JSON.parse(payload.toString()));
+		else if (kind === 6) {
+			const token = payload.readUInt32LE(0), key = (payload[4] & 1) !== 0, len = Buffer.alloc(4);
+			len.writeUInt32LE(payload.length);
+			for (const [sock, sub] of frameSubs) {
+				if (!sub.tokens.has(token)) continue;
+				// Behind: frames dropped until a key frame, which the socket's drain asks for.
+				if (sub.behind.has(token) && !key) continue;
+				if (sock.writableLength > FRAMES_BACKLOG) {
+					sub.behind.add(token);
+					framesWanted(token);
+					continue;
+				}
+				sub.behind.delete(token);
+				sock.cork();
+				sock.write(len);
+				sock.write(payload);
+				sock.uncork();
+			}
+		}
 		else if (kind === 5) rejectReady(new Error(payload.toString()));
 	}, () => {
 		say("relay: the page went away");
@@ -254,7 +363,26 @@ server.on("upgrade", (req, socket, head) => {
 	for (const b of toPage.splice(0)) page.send(b);
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
-const pageUrl = `http://127.0.0.1:${server.address().port}/`;
+const pageUrl = `http://127.0.0.1:${server.address().port}/${framesPort ? "?frames" : ""}`;
+/** --frames-port's clients: the tokens each subscribed to, and those it is behind on (FRAMES_BACKLOG). */
+const frameSubs = new Map();
+/**
+ * Frames a client's socket may hold unsent: beyond it the link is slower
+ * than the frames, and they are dropped until a key frame (about 0.1 s at
+ * the encoder's 40 Mbit/s cap, a few frames at its usual rate).
+ */
+const FRAMES_BACKLOG = 512 << 10;
+const tokenMsg = (t) => {
+	const b = Buffer.alloc(4);
+	b.writeUInt32LE(t);
+	return b;
+};
+/** Tells the page whether anyone still takes `token`'s frames: none, unsubscribe (9); all behind, pause (8). */
+function framesWanted(token) {
+	const subs = [...frameSubs.values()].filter((s) => s.tokens.has(token));
+	if (!subs.length) sendPage(0, 9, tokenMsg(token));
+	else if (subs.every((s) => s.behind.has(token))) sendPage(0, 8, tokenMsg(token));
+}
 
 const profile = mkdtempSync(join(tmpdir(), "kwvk-relay."));
 const chrome = spawn(browser, [...(args.includes("--gpu") ? NATIVE_GPU_FLAGS : WEBGPU_FLAGS), "--no-first-run", `--user-data-dir=${profile}`, pageUrl], { stdio: ["ignore", "ignore", "pipe"] });
@@ -310,6 +438,34 @@ const tcp = net.createServer(onSocket);
 await new Promise((r, j) => tcp.listen(port, "127.0.0.1", r).on("error", j));
 const link = `tcp:127.0.0.1:${tcp.address().port}`;
 say(`relay: listening on ${link}`);
+if (framesPort) {
+	const fs = net.createServer((sock) => {
+		const tokens = new Set(), behind = new Set();
+		frameSubs.set(sock, { tokens, behind });
+		sock.setNoDelay?.(true);
+		// Caught up: a key frame (and the encoder again, if it was paused).
+		sock.on("drain", () => {
+			for (const t of behind) sendPage(0, 7, tokenMsg(t));
+		});
+		let buf = Buffer.alloc(0);
+		sock.on("data", (d) => {
+			buf = Buffer.concat([buf, d]);
+			for (; buf.length >= 4; buf = buf.subarray(4)) {
+				const t = buf.readUInt32LE(0);
+				tokens.add(t);
+				sendPage(0, 7, tokenMsg(t));
+			}
+		});
+		const end = () => {
+			if (!frameSubs.delete(sock)) return;
+			for (const t of tokens) framesWanted(t);
+		};
+		sock.on("close", end);
+		sock.on("error", end);
+	});
+	await new Promise((r, j) => fs.listen(Number(framesPort), "127.0.0.1", r).on("error", j));
+	say(`relay: frames on tcp:127.0.0.1:${fs.address().port}`);
+}
 if (unixPath) {
 	try {
 		unlinkSync(unixPath);

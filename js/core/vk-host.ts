@@ -167,6 +167,14 @@ export interface VkRendererOptions {
 	 * its probe (vk.ts probeCanvas) found the WebGPU canvas path broken.
 	 */
 	external?: boolean;
+	/**
+	 * Called for each external present once its submits are validated, with the
+	 * connection's token and the image's picture (opaque: alpha read as 1),
+	 * before the ICD is answered: a kwnode relay (test/vk/relay.mjs) encodes
+	 * it for a page compositor on another machine (node/PROTOCOL.md, frames).
+	 * The picture is the callee's to close.
+	 */
+	onExternalPresent?: (token: number, picture: ImageBitmap) => Promise<void> | void;
 }
 
 /**
@@ -347,6 +355,7 @@ export class VkRenderer {
 	lost: Promise<{ reason?: string; message?: string }>;
 	isLost = false;
 	onLost?: (info: { reason?: string; message?: string }) => void;
+	onExternalPresent?: VkRendererOptions["onExternalPresent"];
 
 	constructor(opts: VkRendererOptions) {
 		this.device = opts.device;
@@ -354,6 +363,7 @@ export class VkRenderer {
 		this.shaders = opts.shaders;
 		if (opts.onPresent) this.onPresent = opts.onPresent;
 		if (opts.onLost) this.onLost = opts.onLost;
+		if (opts.onExternalPresent) this.onExternalPresent = opts.onExternalPresent;
 		this.externalOk = opts.external ?? typeof (globalThis as any).OffscreenCanvas === "function";
 		this.logFn = opts.log || ((line) => console.warn(line));
 		this.emptyBGL = this.device.createBindGroupLayout({ entries: [] });
@@ -1653,7 +1663,8 @@ const handlers: Record<string, Handler> = {
 				// texel buffer view formats and limits (vk/PROTOCOL.md, Amendments, "Texel buffers")
 				texelBuffers: texelTable(dev.limits.maxStorageBufferBindingSize),
 				subgroupSize: c.subgroupSize,
-				...(c.token ? { external: { token: c.token } } : {}),
+				// frames: each external present's picture goes on (onExternalPresent), so the ICD commits without its reply
+				...(c.token ? { external: { token: c.token, ...(c.r.onExternalPresent ? { frames: 1 } : {}) } } : {}),
 			},
 		};
 	},
@@ -2180,8 +2191,21 @@ const handlers: Record<string, Handler> = {
 			if (!img.exportId) throw new Error(`image ${msg.image} was not exported (exportImages)`);
 			c.stats.externalPresents++;
 			return {
-				defer: c.checked.then(() => {
+				defer: c.checked.then(async () => {
 					img.presented = true;
+					const send = c.r.onExternalPresent;
+					if (send) {
+						const pic = c.r.picture(img, true);
+						// A callee that throws, at once or later, costs this frame only (never the device): its picture is closed.
+						if (pic) {
+							try {
+								await send(c.token, pic);
+							} catch (e) {
+								pic.close();
+								c.log(`kwvk: onExternalPresent: ${(e as Error)?.message ?? e}`);
+							}
+						}
+					}
 					return { json: { width: w, height: h } };
 				}),
 			};

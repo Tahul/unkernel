@@ -6,12 +6,19 @@
 #include "kwvk.h"
 #include "spirv.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <linux/userfaultfd.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -320,6 +327,7 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	}
 	/* the host turns swapchain images into a page compositor's pictures (wsi.c, external buffers) */
 	pd->ext_token = (uint32_t)js_num(js_get(js_get(rep->json, "external"), "token"), 0);
+	pd->ext_frames = js_num(js_get(js_get(rep->json, "external"), "frames"), 0) != 0;
 	uint32_t t2 = lim(L, "maxTextureDimension2D", 8192);
 	pd->max2d = t2;
 	l->maxImageDimension1D = lim(L, "maxTextureDimension1D", 8192);
@@ -773,6 +781,181 @@ static API void CALL kw_vkGetDeviceQueue(VkDevice dh, uint32_t fam, uint32_t idx
 
 /* ---- memory ---- */
 
+/*
+ * Write tracking. Apps keep hundreds of MiB mapped (DDNet while it loads,
+ * ggml's CPU tensors) and write a few KiB between flushes. A shadow is its
+ * own mapping, registered for asynchronous userfaultfd write protection:
+ * the kernel marks a page written at its first write since the last scan,
+ * the app's or a syscall's (read(2) straight into mapped memory works, as
+ * it would not under mprotect), and PAGEMAP_SCAN returns the written pages
+ * and protects them again in one call. A flush diffs only the pages marked
+ * in wd. KWVK_SCAN=1, a kernel without it, a forked child (the fds are the
+ * parent's) or a failed scan: every byte is diffed. Writes the kernel makes
+ * through a long-term pin (io_uring's registered buffers) skip the page
+ * table, so are not seen: KWVK_SCAN=1 for such apps.
+ */
+static pthread_once_t wt_once = PTHREAD_ONCE_INIT;
+static int wt_uffd = -1, wt_pagemap = -1;
+static volatile int wt_forked;
+
+static void wt_atfork_child(void) { wt_forked = 1; }
+
+/* the loader unloads the ICD at vkDestroyInstance, and a later instance loads it again */
+__attribute__((destructor)) static void wt_fini(void)
+{
+	if (wt_uffd >= 0)
+		close(wt_uffd);
+	if (wt_pagemap >= 0)
+		close(wt_pagemap);
+}
+
+/* bytes of a memory's written-page bitmap (wd), one bit a page of its shadow */
+static size_t wd_bytes(size_t maplen) { return (maplen / 4096 + 63) / 64 * 8; }
+
+/* bytes of b that lie in its memory m (b->offset < m->size), word-rounded */
+static uint64_t buf_span(const struct kw_buffer *b, const struct kw_memory *m)
+{
+	uint64_t size = round4(b->size), room = round4(m->size) - b->offset;
+	return size < room ? size : room;
+}
+
+static void wt_init(void)
+{
+	const char *e = getenv("KWVK_SCAN");
+	if (e && *e && strcmp(e, "0"))
+		return;
+	/* user-mode only needs no privilege; asynchronous faults never reach the
+	 * fd, so the kernel's own writes are resolved too */
+	int uffd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
+	if (uffd < 0) {
+		kw_log("write tracking: no userfaultfd (%s), diffing every mapped byte", strerror(errno));
+		return;
+	}
+	struct uffdio_api api = {.api = UFFD_API, .features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED};
+	int pm = -1;
+	/* an empty PAGEMAP_SCAN: 0 where the kernel has it */
+	struct pm_scan_arg probe = {.size = sizeof probe};
+	if (ioctl(uffd, UFFDIO_API, &api) < 0 || (pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC)) < 0 ||
+	    ioctl(pm, PAGEMAP_SCAN, &probe) < 0) {
+		kw_log("write tracking: no asynchronous write protection or PAGEMAP_SCAN (%s), diffing every mapped byte", strerror(errno));
+		if (pm >= 0)
+			close(pm);
+		close(uffd);
+		return;
+	}
+	pthread_atfork(NULL, NULL, wt_atfork_child);
+	wt_uffd = uffd; /* kept open: closing it unregisters every range */
+	wt_pagemap = pm;
+}
+
+/* a tracked shadow of n bytes, or NULL (the caller mallocs one) */
+static uint8_t *wt_alloc(struct kw_memory *m, size_t n)
+{
+	pthread_once(&wt_once, wt_init);
+	if (wt_uffd < 0 || wt_forked)
+		return NULL;
+	size_t len = (n + 4095) & ~(size_t)4095;
+	void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return NULL;
+	struct uffdio_register r = {.range = {(uintptr_t)p, len}, .mode = UFFDIO_REGISTER_MODE_WP};
+	struct uffdio_writeprotect w = {.range = {(uintptr_t)p, len}, .mode = UFFDIO_WRITEPROTECT_MODE_WP};
+	uint64_t *wd = calloc(1, wd_bytes(len));
+	if (!wd || ioctl(wt_uffd, UFFDIO_REGISTER, &r) < 0 || ioctl(wt_uffd, UFFDIO_WRITEPROTECT, &w) < 0) {
+		kw_log("write tracking: registering %zu bytes failed (%s), diffing them whole", len, strerror(errno));
+		free(wd);
+		munmap(p, len);
+		return NULL;
+	}
+	m->maplen = len;
+	m->wd = wd;
+	return p;
+}
+
+static void wt_off(struct kw_memory *m)
+{
+	free(m->wd);
+	m->wd = NULL;
+}
+
+static int wt_bit(const struct kw_memory *m, uint64_t pg) { return (m->wd[pg >> 6] >> (pg & 63)) & 1; }
+
+/* [lo, hi) of m (memory offsets) differs from `sent` other than by writes */
+static void wt_mark(struct kw_memory *m, uint64_t lo, uint64_t hi)
+{
+	if (!m->wd || lo >= hi)
+		return;
+	for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++)
+		m->wd[pg >> 6] |= 1ull << (pg & 63);
+}
+
+/* with d->mu held: the pages of [lo, hi) written since the last scan, into wd */
+static void wt_collect(struct kw_memory *m, uint64_t lo, uint64_t hi)
+{
+	if (!m->wd)
+		return;
+	if (wt_forked) {
+		wt_off(m);
+		return;
+	}
+	lo &= ~4095ull;
+	hi = hi > m->maplen - 4095 ? m->maplen : (hi + 4095) & ~4095ull;
+	if (lo >= hi)
+		return;
+	uint64_t base = (uintptr_t)m->shadow;
+	struct page_region v[64];
+	struct pm_scan_arg a = {
+		.size = sizeof a,
+		.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC,
+		.start = base + lo,
+		.end = base + hi,
+		.vec = (uintptr_t)v,
+		.vec_len = 64,
+		.category_mask = PAGE_IS_WRITTEN,
+		.return_mask = PAGE_IS_WRITTEN,
+	};
+	for (;;) {
+		long n = ioctl(wt_pagemap, PAGEMAP_SCAN, &a);
+		if (n < 0) {
+			/* what it protected before failing is unknown: diff it all from now on */
+			kw_err("write tracking: PAGEMAP_SCAN failed (%s), diffing every byte of %zu mapped", strerror(errno), m->maplen);
+			wt_off(m);
+			return;
+		}
+		for (long i = 0; i < n; i++)
+			wt_mark(m, v[i].start - base, v[i].end - base);
+		if (n < 64 || a.walk_end >= a.end)
+			break;
+		a.start = a.walk_end;
+	}
+}
+
+/* the span of m the next flush diffs, collected once for all its ranges */
+static void wt_want(struct kw_memory *m, uint64_t lo, uint64_t hi)
+{
+	if (!m->wd || lo >= hi)
+		return;
+	if (!m->want) {
+		m->want = 1;
+		m->want_lo = lo;
+		m->want_hi = hi;
+		return;
+	}
+	if (lo < m->want_lo)
+		m->want_lo = lo;
+	if (hi > m->want_hi)
+		m->want_hi = hi;
+}
+
+static void wt_collect_wanted(struct kw_device *d)
+{
+	for (struct kw_memory *m = d->mems; m; m = m->next)
+		if (m->want) {
+			m->want = 0;
+			wt_collect(m, m->want_lo, m->want_hi);
+		}
+}
+
 static API VkResult CALL kw_vkAllocateMemory(VkDevice dh, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out)
 {
 	(void)a;
@@ -780,6 +963,8 @@ static API VkResult CALL kw_vkAllocateMemory(VkDevice dh, const VkMemoryAllocate
 	if (ai->memoryTypeIndex >= d->pd->mem.memoryTypeCount)
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	struct kw_memory *m = calloc(1, sizeof *m);
+	if (!m)
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
 	m->type = ai->memoryTypeIndex;
 	m->size = ai->allocationSize;
 	if (m->type != 0 && m->size > d->pd->mem.memoryHeaps[1].size) {
@@ -791,11 +976,13 @@ static API VkResult CALL kw_vkAllocateMemory(VkDevice dh, const VkMemoryAllocate
 	if (m->type != 0) {
 		/* mapped pointers are aligned to minMemoryMapAlignment (64; ggml
 		 * asserts on it) and more: a page */
-		void *p = NULL;
-		if (posix_memalign(&p, 4096, round4(m->size) + 4) == 0)
-			memset(p, 0, round4(m->size) + 4);
-		else
-			p = NULL;
+		void *p = wt_alloc(m, round4(m->size) + 4); /* zeroed by mmap */
+		if (!p) {
+			if (posix_memalign(&p, 4096, round4(m->size) + 4) == 0)
+				memset(p, 0, round4(m->size) + 4);
+			else
+				p = NULL;
+		}
 		m->shadow = p;
 		if (!m->shadow) {
 			free(m);
@@ -830,7 +1017,11 @@ static API void CALL kw_vkFreeMemory(VkDevice dh, VkDeviceMemory mh, const VkAll
 		if (b->mem == m)
 			b->mem = NULL;
 	pthread_mutex_unlock(&d->mu);
-	free(m->shadow);
+	if (m->maplen)
+		munmap(m->shadow, m->maplen);
+	else
+		free(m->shadow);
+	free(m->wd);
 	free(m->sent);
 	free(m);
 }
@@ -856,36 +1047,54 @@ static API VkResult CALL kw_vkMapMemory(VkDevice dh, VkDeviceMemory mh, VkDevice
 			return VK_ERROR_OUT_OF_HOST_MEMORY;
 		}
 		memcpy(m->sent, m->shadow, round4(m->size) + 4);
+		/* the copy equals the shadow but where zeroed below; writes from
+		 * now on are in the page table until a flush collects them */
+		if (m->wd)
+			memset(m->wd, 0, wd_bytes(m->maplen));
 		for (struct kw_buffer *b = d->buffers; b; b = b->next)
 			if (b->mem == m && b->fresh && b->offset < m->size) {
-				uint64_t size = round4(b->size), room = round4(m->size) - b->offset;
-				memset(m->sent + b->offset, 0, size < room ? size : room);
+				memset(m->sent + b->offset, 0, buf_span(b, m));
+				wt_mark(m, b->offset, b->offset + buf_span(b, m));
 				b->fresh = 0;
 			}
 	}
-	m->mapped = m->touched = 1;
+	m->mapped = 1;
 	pthread_mutex_unlock(&d->mu);
 	*pp = m->shadow + off;
 	return VK_SUCCESS;
 }
 
+static void flush_mem(struct kw_device *d, struct kw_memory *m, uint64_t lo, uint64_t hi);
+
+/* what the app wrote anywhere in m goes, then the last-sent copy */
 static API void CALL kw_vkUnmapMemory(VkDevice dh, VkDeviceMemory mh)
 {
 	struct kw_device *d = DEV(dh);
 	struct kw_memory *m = HANDLE(struct kw_memory, mh);
-	kw_flush_writes(d, m);
+	int64_t t0 = kw_now();
 	pthread_mutex_lock(&d->mu);
+	flush_mem(d, m, 0, round4(m->size));
 	m->mapped = 0;
-	m->touched = 0;
 	free(m->sent); /* rebuilt from the shadow at the next map */
 	m->sent = NULL;
 	pthread_mutex_unlock(&d->mu);
+	kw_stats.flush_ns += kw_now() - t0;
 }
 
+/* only the ranges given: the memory is coherent, so what the app wrote
+ * elsewhere still reaches the commands that read it (the submit flush) */
 static API VkResult CALL kw_vkFlushMappedMemoryRanges(VkDevice dh, uint32_t n, const VkMappedMemoryRange *r)
 {
-	for (uint32_t i = 0; i < n; i++)
-		kw_flush_writes(DEV(dh), HANDLE(struct kw_memory, r[i].memory));
+	struct kw_device *d = DEV(dh);
+	int64_t t0 = kw_now();
+	pthread_mutex_lock(&d->mu);
+	for (uint32_t i = 0; i < n; i++) {
+		struct kw_memory *m = HANDLE(struct kw_memory, r[i].memory);
+		if (r[i].offset < m->size)
+			flush_mem(d, m, r[i].offset, r[i].size == VK_WHOLE_SIZE || r[i].size > m->size - r[i].offset ? round4(m->size) : r[i].offset + r[i].size);
+	}
+	pthread_mutex_unlock(&d->mu);
+	kw_stats.flush_ns += kw_now() - t0;
 	return VK_SUCCESS;
 }
 
@@ -902,36 +1111,13 @@ static API void CALL kw_vkGetDeviceMemoryCommitment(VkDevice d, VkDeviceMemory m
 	*out = HANDLE(struct kw_memory, m)->size;
 }
 
-/* the words of [lo, hi) of b (buffer offsets) that the CPU changed since they
- * were last sent: writeBuffer messages, then the last-sent copy updated */
-static void send_diff_range(struct kw_device *d, struct kw_buffer *b, uint64_t lo, uint64_t hi)
+/* diff [lo, hi) of b (buffer offsets) against s (the shadow there) and t
+ * (the last-sent copy) */
+static void diff_span(struct kw_device *d, struct kw_buffer *b, uint8_t *s, uint8_t *t, uint64_t lo, uint64_t hi, size_t big)
 {
-	struct kw_memory *m = b->mem;
-	if (!m || !m->sent || b->offset >= m->size)
-		return;
-	uint64_t size = round4(b->size);
-	uint64_t room = round4(m->size) - b->offset;
-	if (size > room)
-		size = room;
-	lo &= ~3ull;
-	if (hi > size)
-		hi = size;
-	if (lo >= hi)
-		return;
-	uint8_t *s = m->shadow + b->offset, *t = m->sent + b->offset;
 	kw_stats.scan_bytes += hi - lo;
 	if (!memcmp(s + lo, t + lo, hi - lo))
 		return;
-	/* Unchanged words inside a span are sent too: harmless where the GPU
-	 * has no write pending (the host then holds the last-sent bytes), so
-	 * there spans are found in 4 KiB blocks (an upload changes every byte),
-	 * else in 64-byte blocks and words. */
-	size_t big = 64;
-	int pending = 0;
-	for (int k = 0; k < b->dirty.n && !pending; k++)
-		pending = b->dirty.lo[k] < hi && b->dirty.hi[k] > lo;
-	if (!pending)
-		big = 4096;
 	size_t i = lo;
 	while (i < hi) {
 		/* unchanged spans: memcmp in large steps, then words */
@@ -969,31 +1155,75 @@ static void send_diff_range(struct kw_device *d, struct kw_buffer *b, uint64_t l
 	}
 }
 
-static void send_diff(struct kw_device *d, struct kw_buffer *b) { send_diff_range(d, b, 0, UINT64_MAX); }
-
-/* with d->mu held */
-static void flush_locked(struct kw_device *d, struct kw_memory *only)
+/* the words of [lo, hi) of b (buffer offsets) that the CPU changed since they
+ * were last sent: writeBuffer messages, then the last-sent copy updated; with
+ * write tracking only on the pages marked (collected before) */
+static void send_diff_range(struct kw_device *d, struct kw_buffer *b, uint64_t lo, uint64_t hi)
 {
-	for (struct kw_buffer *b = d->buffers; b; b = b->next)
-		if (b->mem && b->mem->touched && (!only || b->mem == only))
-			send_diff(d, b);
-	for (struct kw_memory *m = d->mems; m; m = m->next)
-		if (!m->mapped && (!only || m == only))
-			m->touched = 0;
+	struct kw_memory *m = b->mem;
+	if (!m || !m->sent || b->offset >= m->size)
+		return;
+	uint64_t size = buf_span(b, m);
+	lo &= ~3ull;
+	if (hi > size)
+		hi = size;
+	if (lo >= hi)
+		return;
+	uint8_t *s = m->shadow + b->offset, *t = m->sent + b->offset;
+	/* Unchanged words inside a span are sent too: harmless where the GPU
+	 * has no write pending (the host then holds the last-sent bytes), so
+	 * there spans are found in 4 KiB blocks (an upload changes every byte),
+	 * else in 64-byte blocks and words. */
+	size_t big = 64;
+	int pending = 0;
+	for (int k = 0; k < b->dirty.n && !pending; k++)
+		pending = b->dirty.lo[k] < hi && b->dirty.hi[k] > lo;
+	if (!pending)
+		big = 4096;
+	if (m->wd && wt_forked)
+		wt_off(m);
+	if (!m->wd) {
+		diff_span(d, b, s, t, lo, hi, big);
+		return;
+	}
+	uint64_t A = b->offset + lo, B = b->offset + hi, end = round4(m->size) + 4;
+	for (uint64_t p = A >> 12, last = (B - 1) >> 12; p <= last; p++) {
+		if (!wt_bit(m, p))
+			continue;
+		uint64_t q = p;
+		while (q < last && wt_bit(m, q + 1))
+			q++;
+		uint64_t s0 = p << 12 > A ? p << 12 : A, e0 = (q + 1) << 12 < B ? (q + 1) << 12 : B;
+		diff_span(d, b, s, t, s0 - b->offset, e0 - b->offset, big);
+		/* a page diffed in part stays marked while the rest of it differs */
+		for (uint64_t r = p; r <= q; r++) {
+			uint64_t ps = r << 12, pe = (r + 1) << 12 < end ? (r + 1) << 12 : end;
+			if (ps < A && memcmp(m->shadow + ps, m->sent + ps, A - ps))
+				continue;
+			if (B < pe && memcmp(m->shadow + B, m->sent + B, pe - B))
+				continue;
+			m->wd[r >> 6] &= ~(1ull << (r & 63));
+		}
+		p = q;
+	}
 }
 
-void kw_flush_writes(struct kw_device *d, struct kw_memory *only)
+/* with d->mu held: CPU writes to [lo, hi) of m (memory offsets); only while
+ * mapped (`sent` lives only then) */
+static void flush_mem(struct kw_device *d, struct kw_memory *m, uint64_t lo, uint64_t hi)
 {
-	int64_t t0 = kw_now();
-	pthread_mutex_lock(&d->mu);
-	flush_locked(d, only);
-	pthread_mutex_unlock(&d->mu);
-	kw_stats.flush_ns += kw_now() - t0;
+	if (!m->sent)
+		return;
+	wt_collect(m, lo, hi);
+	for (struct kw_buffer *b = d->buffers; b; b = b->next)
+		if (b->mem == m && b->offset < hi && lo < b->offset + round4(b->size))
+			send_diff_range(d, b, lo > b->offset ? lo - b->offset : 0, hi - b->offset);
 }
 
 /* with d->mu held: at vkQueueSubmit, only what its commands may read or
- * write (vk/PROTOCOL.md, Amendments, "Submit flush") */
-static void flush_list(struct kw_device *d, const struct kw_written *l, size_t n)
+ * write (vk/PROTOCOL.md, Amendments, "Submit flush"); with want, only the
+ * spans write tracking collects before the diff */
+static void flush_list(struct kw_device *d, const struct kw_written *l, size_t n, int want)
 {
 	for (size_t i = 0; i < n; i++) {
 		struct kw_buffer *b = l[i].buf;
@@ -1001,10 +1231,16 @@ static void flush_list(struct kw_device *d, const struct kw_written *l, size_t n
 		struct kw_buffer *x = d->buffers;
 		while (x && x != b)
 			x = x->next;
-		if (!x || !b->mem || !b->mem->touched)
+		if (!x || !b->mem || !b->mem->sent)
 			continue;
-		for (int q = 0; q < l[i].r.n; q++)
-			send_diff_range(d, b, l[i].r.lo[q], l[i].r.hi[q]);
+		for (int q = 0; q < l[i].r.n; q++) {
+			if (!want) {
+				send_diff_range(d, b, l[i].r.lo[q], l[i].r.hi[q]);
+				continue;
+			}
+			uint64_t size = round4(b->size), hi = l[i].r.hi[q] < size ? l[i].r.hi[q] : size;
+			wt_want(b->mem, b->offset + l[i].r.lo[q], b->offset + hi);
+		}
 	}
 }
 
@@ -1112,9 +1348,7 @@ void kw_readback(struct kw_device *d, struct kw_memory *only)
 			if (b->offset >= b->mem->size)
 				continue;
 			/* only the ranges submitted work may have written (vk/PROTOCOL.md) */
-			uint64_t size = (b->size + 3) & ~3ull, room = round4(b->mem->size) - b->offset;
-			if (size > room)
-				size = room;
+			uint64_t size = buf_span(b, b->mem);
 			for (int k = 0; k < r.n; k++) {
 				uint64_t lo = r.lo[k] & ~3ull, hi = r.hi[k] < size ? (r.hi[k] + 3) & ~3ull : size;
 				if (hi > size)
@@ -1230,9 +1464,8 @@ static API VkResult CALL kw_vkBindBufferMemory(VkDevice dh, VkBuffer bh, VkDevic
 	b->fresh = !m->sent;
 	if (m->sent && off < m->size) {
 		/* the host buffer starts zeroed: make the diff send what is there */
-		uint64_t size = round4(b->size), room = round4(m->size) - off;
-		memset(m->sent + off, 0, size < room ? size : room);
-		m->touched = 1;
+		memset(m->sent + off, 0, buf_span(b, m));
+		wt_mark(m, off, off + buf_span(b, m));
 	}
 	pthread_mutex_unlock(&d->mu);
 	return VK_SUCCESS;
@@ -3612,9 +3845,13 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 	/* host-visible memory: CPU writes to what these commands may read or
 	 * write, not every mapped byte (ggml keeps hundreds of MiB mapped) */
 	int64_t t0 = kw_now();
-	for (uint32_t k = 0; k < ncb; k++) {
-		flush_list(d, cbs[k]->reads, cbs[k]->nreads);
-		flush_list(d, cbs[k]->written, cbs[k]->nwritten);
+	for (int want = 1; want >= 0; want--) {
+		for (uint32_t k = 0; k < ncb; k++) {
+			flush_list(d, cbs[k]->reads, cbs[k]->nreads, want);
+			flush_list(d, cbs[k]->written, cbs[k]->nwritten, want);
+		}
+		if (want)
+			wt_collect_wanted(d);
 	}
 	kw_stats.flush_ns += kw_now() - t0;
 	t0 = kw_now();

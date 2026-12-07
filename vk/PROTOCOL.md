@@ -97,8 +97,8 @@ HOST_COHERENT (a malloc'd shadow); no DEVICE_LOCAL | HOST_VISIBLE type
   sent them (it keeps a last-sent copy and diffs; unmapped and never-written
   memory sends nothing): before each vkQueueSubmit, for the ranges of
   buffers that the submitted commands may read or write (Amendments,
-  "Submit flush"), and at vkUnmapMemory and vkFlushMappedMemoryRanges, for
-  the whole memory.
+  "Submit flush"), at vkFlushMappedMemoryRanges for the ranges given, and
+  at vkUnmapMemory for the whole memory.
 - `{"op":"readBuffer","r":N,"buffer":id,"offset":o,"size":s}` -> reply
   with the bytes as binary. The ICD tracks the byte ranges of buffers the
   GPU may have written (copy destinations, storage buffers in descriptor
@@ -745,6 +745,14 @@ sides can (Amendments, "External present").
     wl_surface.attach of the image's buffer, damage of the whole buffer, a
     frame callback (FIFO pacing as with wl_shm), commit. A present of an
     image not exported fails (err: a lost device).
+  - Frames (2026-12-05): a hello reply with `"external":{"token":T,
+    "frames":1}` is from a host that passes each external present's
+    picture on before its reply (`VkRendererOptions.onExternalPresent`: a
+    kwnode relay encoding it for a page elsewhere, test/vk/relay.mjs
+    `--frames-port`), whose page resolves a commit to the newest picture it
+    received, not to the image. The ICD then commits without waiting for
+    the reply, and waits for it before it acquires the image again. The
+    picture is opaque (alpha read as 1), whatever the swapchain's alpha.
   - Lifetime: the image is the buffer. The ICD acquires an image again
     only once its wl_buffer was released (wland releases at the commit's
     ACK; after 100 ms it renders into it anyway rather than hang). At

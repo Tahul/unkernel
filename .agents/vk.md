@@ -372,6 +372,24 @@ vk/PROTOCOL.md, Amendments, "Device memory tracking", is the contract.
   DDNet maps only HOST_CACHED memory; ggml-vulkan, SDL3's GPU API and
   vkd3d pick type 0 and 1 for the same uses with or without the flag);
   there is no DEVICE_LOCAL | HOST_VISIBLE type.
+  Only pages written since the last flush are diffed: shadows are mappings
+  of their own, registered for asynchronous userfaultfd write protection
+  (`UFFD_FEATURE_WP_ASYNC`); the kernel marks a page at its first write,
+  the app's or a syscall's (`read(2)` into mapped memory works), and a
+  flush gets and re-protects the written pages with one `PAGEMAP_SCAN`
+  over the span it diffs; a page diffed only in part stays marked until the
+  rest matches the last-sent copy. Without it (`KWVK_SCAN=1`, a kernel
+  without `HAVE_ARCH_USERFAULTFD_WP` or `PAGEMAP_SCAN`, both probed once
+  per load of the ICD, a forked child, a failed scan) every byte in range
+  is diffed. Writes the kernel makes through a long-term pin (io_uring's
+  registered buffers) bypass the page table and are not seen: such apps
+  need `KWVK_SCAN=1`. The two fds close when the loader unloads the ICD.
+  vk-mapped runs once tracked, then again with `KWVK_SCAN=1`. vkFlushMappedMemoryRanges diffs only the ranges
+  given (the memory is coherent: the submit flush still finds writes
+  elsewhere), vkUnmapMemory the whole memory. vk-mapped (256 MiB mapped,
+  64 bytes a step, SwiftShader, 2026-12-05): an explicit flush of the whole
+  memory 302 ms to 0.7-1.2 ms in the guest (the scan of its page table),
+  of the 64 bytes written 0.11-0.13 ms.
   CPU writes to mapped memory are found by diffing the shadow against a
   last-sent copy at each submit, over the ranges its commands may read or
   write (descriptors as bound, copy regions, vertex, index and indirect
@@ -504,7 +522,17 @@ also waited for the GPU's queue (`onSubmittedWorkDone`).
   desktop) and the swapchain is B8G8R8A8, the ICD makes one wl_buffer per
   swapchain image named (token << 32) | export id, and a present is a
   request without pixels whose reply (after the validation of earlier
-  submits) comes before the commit. The page resolves each commit with
+  submits) comes before the commit. A host whose hello says
+  `external.frames` (a kwnode relay with `--frames-port`: it encodes the
+  picture at the present, node/PROTOCOL.md) is a network round trip away,
+  and its compositor shows the newest decoded frame, not the committed
+  image: there the commit goes at once and the image's next acquire waits
+  for the reply. The picture is opaque (alpha read as 1). A callback that
+  throws costs that frame only, never the device. The relay encodes a
+  connection's frames only while a frames client wants them: it pauses
+  while every client of the token is behind (its socket over
+  `FRAMES_BACKLOG`) and goes on with a key frame when one drains, and it
+  closes the encoder when the last client goes (test/vk/relay.mjs). The page resolves each commit with
   `vm.vk.externalImage()`: a copy of the GPUTexture into a WebGPU
   OffscreenCanvas on the renderer's device, `transferToImageBitmap()`
   (synchronous: the renderer is on the page's thread in both modes, so

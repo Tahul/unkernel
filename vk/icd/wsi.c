@@ -454,12 +454,16 @@ struct kw_swapchain {
 	int external;
 	struct wl_proxy *ebuf[MAXIMG];
 	int ebusy[MAXIMG];
+	/* each image's present, its reply not yet read (ext_frames: present_external) */
+	uint32_t ereply[MAXIMG];
 	/* x11 */
 	void *xconn;
 	uint32_t xwin, xgc;
 	uint8_t xdepth;
 	int xchecked;
 };
+
+static VkResult ext_wait(struct kw_swapchain *sc, uint32_t idx);
 
 static void reg_global(void *data, struct wl_proxy *reg, uint32_t name, const char *iface, uint32_t ver)
 {
@@ -730,6 +734,8 @@ static API void CALL kw_vkDestroySwapchainKHR(VkDevice dh, VkSwapchainKHR sh, co
 	if (!sc)
 		return;
 	struct kw_device *d = (struct kw_device *)dh;
+	for (uint32_t i = 0; i < sc->n; i++)
+		ext_wait(sc, i);
 	ext_drain(sc);
 	struct jb j = {0};
 	JS(&j, "{\"op\":\"destroy\",\"ids\":[");
@@ -770,6 +776,8 @@ static API VkResult CALL kw_vkAcquireNextImageKHR(VkDevice d, VkSwapchainKHR sh,
 	/* external buffers: the image is the buffer, so it is acquired again only once
 	 * the compositor released it (it takes the content at commit and releases after
 	 * its ACK); after 100 ms render into it anyway rather than hang (a stalled link) */
+	if (sc->external && ext_wait(sc, sc->next) != VK_SUCCESS)
+		return VK_ERROR_DEVICE_LOST;
 	if (sc->external && sc->ebusy[sc->next]) {
 		int64_t t0 = kw_now();
 		for (int t = 0; sc->ebusy[sc->next] && t < 20; t++)
@@ -832,21 +840,37 @@ static void wl_pace(struct kw_swapchain *sc)
 		wl_pump(sc, 0);
 }
 
-/* external buffers: the host replies once the frame is queued on its device
- * (and its submits validated), then the commit names the image's wl_buffer;
- * the page's compositor takes the image's content at that commit */
+/* the reply to image idx's last present: the frame is queued on the host's
+ * device (and its submits validated), and a host that passes pictures on has
+ * taken it, so rendering into the image again cannot change it */
+static VkResult ext_wait(struct kw_swapchain *sc, uint32_t idx)
+{
+	uint32_t r = sc->ereply[idx];
+	if (!r)
+		return VK_SUCCESS;
+	sc->ereply[idx] = 0;
+	struct kw_reply *rep = link_wait(sc->dev->link, r);
+	int lost = kw_reply_lost(sc->dev->link, rep, "vkQueuePresentKHR");
+	reply_free(rep);
+	return lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
+
+/* external buffers: the commit names the image's wl_buffer. The page's own
+ * renderer: its compositor takes the image's content at that commit, so the
+ * commit waits for the reply (the frame's commands travel on this link, the
+ * commit on wland's). A host that passes each picture on at the present
+ * (ext_frames: a kwnode relay, which encodes it for the page) answers a
+ * network round trip later: the commit goes at once, and the image's next
+ * acquire waits for the reply. */
 static VkResult present_external(struct kw_swapchain *sc, uint32_t idx)
 {
 	struct kw_device *d = sc->dev;
 	struct jb j = {0};
 	jb_printf(&j, "{\"op\":\"present\",\"image\":%u,\"readback\":0,\"external\":1}", sc->imgs[idx].id);
-	struct kw_reply *rep = link_call(d->link, &j, NULL, 0);
+	sc->ereply[idx] = link_send(d->link, &j, NULL, 0, 1);
 	jb_free(&j);
-	if (kw_reply_lost(d->link, rep, "vkQueuePresentKHR")) {
-		reply_free(rep);
+	if (!d->pd->ext_frames && ext_wait(sc, idx) != VK_SUCCESS)
 		return VK_ERROR_DEVICE_LOST;
-	}
-	reply_free(rep);
 	wl_pace(sc);
 	sc->ebusy[idx] = 1;
 	wl_commit(sc, sc->ebuf[idx]);
