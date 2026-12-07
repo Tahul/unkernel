@@ -3,11 +3,16 @@
 // kwnode's executor candidates on the kwemu benchmark guests (guest MIPS):
 // the native kwemu (no JIT, kwnode's executor today), kwemu's wasm build
 // with its JIT on V8 (this Node, test/kwemu-jit-host.mjs) and on Wasmtime
-// (zig-out/bin/kwemu-wasmtime, built with -Dwasmtime=DIR).
+// (zig-out/bin/kwemu-wasmtime, built with -Dwasmtime=DIR), then a kwnode
+// core on loopback with each of its executors (`executor = "native"` and,
+// in a kwnode built with -Dwasmtime, `"wasmtime"`) under the harness's
+// --remote, whose MIPS include the round trips.
 // usage: node node/bench/executors.mjs [zig-out prefix] [--reps N]
 import { readFile } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createJitHost } from "../../test/kwemu-jit-host.mjs";
 
@@ -66,8 +71,40 @@ function wt(elf, args) {
   return { out: p.stdout, mips: mips(p.stderr) };
 }
 
+const kwnodeBin = join(prefix, "bin", "kwnode");
+const tmp = mkdtempSync(join(tmpdir(), "kwnode-bench-"));
+const nodes = [];
+
+async function startKwnode(executor) {
+  const s = createServer();
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  const port = s.address().port;
+  await new Promise((r) => s.close(r));
+  const cfg = join(tmp, `${executor}.toml`);
+  writeFileSync(cfg, `cores = 1\nram = "1G"\nlisten = "127.0.0.1:${port}"\ntoken = "bench"\nexecutor = "${executor}"\n`);
+  if (spawnSync(kwnodeBin, ["--config", cfg, "--check"]).status !== 0) return null;
+  const proc = spawn(kwnodeBin, ["--config", cfg], { stdio: ["ignore", "ignore", "pipe"] });
+  nodes.push(proc);
+  let log = "";
+  proc.stderr.on("data", (b) => (log += b));
+  while (!log.includes("listening on")) {
+    if (proc.exitCode !== null) throw new Error(`kwnode (${executor}) did not start:\n${log}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return (elf, args) => {
+    const p = spawnSync(join(prefix, "bin", "kwemu-harness"), ["--stats", "--remote", `127.0.0.1:${port}`, "--token", "bench", elf, ...args], { encoding: "utf8" });
+    return { out: p.stdout, mips: mips(p.stderr) };
+  };
+}
+
 const modes = [["native (no JIT)", native], ["V8 JIT", v8]];
 if (existsSync(wasmtime)) modes.push(["Wasmtime JIT", wt]);
+if (existsSync(kwnodeBin)) {
+  for (const [name, ex] of [["kwnode native", "native"], ["kwnode Wasmtime", "wasmtime"]]) {
+    const run = await startKwnode(ex);
+    if (run) modes.push([name, run]);
+  }
+}
 console.log(`| benchmark | ${modes.map(([m]) => m).join(" | ")} | outputs |`);
 console.log(`| --- | ${modes.map(() => "---:").join(" | ")} | --- |`);
 for (const c of cases) {
@@ -86,3 +123,4 @@ for (const c of cases) {
   }
   console.log(`| ${c.name} | ${cols.join(" | ")} | ${outs.size === 1 ? "same" : "DIFFER"} |`);
 }
+for (const p of nodes) p.kill();
