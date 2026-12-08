@@ -2137,6 +2137,10 @@ and applies at the next boot (`rebootPending()`: a banner offers the
 reboot). nodes.ts holds `node=`'s format, the probe and the routing
 (web/test/nodes.test.ts); the SDK gets them as `createKernel({ nodes })`.
 
+- The dev server's machines: `KW_HEAD` and `KW_MACHINEUSE` (the
+  environment or `web/.env.local`, quoted) are `head=` and `machineuse=`
+  where the browser saved none (vite.config.ts `__KW_DEV_MACHINES__`,
+  empty in a build), so a fresh profile on localhost boots with them.
 - Found from the start (main.tsx `startMachines()`): each machine probed on
   a connection of its own every 15 s while the page is visible (its offer;
   online, offline with when it was last seen, or refused: a bad token or

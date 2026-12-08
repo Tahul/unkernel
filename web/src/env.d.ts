@@ -16,6 +16,9 @@ declare const __KW_BUILD__: {
 /** KW_WISP at build time, split at commas: the page's default Wisp servers (net.ts); empty for the project's own. */
 declare const __KW_WISP__: readonly string[];
 
+/** The dev server's machines (KW_HEAD, KW_MACHINEUSE; vite.config.ts): defaults of a browser that saved none; empty in a build. */
+declare const __KW_DEV_MACHINES__: { head: string; machineuse: string };
+
 /**
  * The page's kernel and distro images (vite.config.ts, web/scripts/kernel.ts
  * pageSource()): the base bundle's UP kernel and its SMP one (null without

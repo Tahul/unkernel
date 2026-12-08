@@ -20,6 +20,12 @@
 // KW_WISP=<url>[,<url>...]: the page's default Wisp servers (__KW_WISP__,
 // src/net.ts) instead of the project's, which refuses other origins; a
 // relative URL (/wisp/) is on the page's own origin.
+// KW_HEAD=<ws(s) URL with #token=> and KW_MACHINEUSE ("NAME [CORES] [gpu]"
+// per line, \n between lines): the dev server's machines (a kwhead and what
+// a load uses of each, config.ts), the defaults of a browser that saved none;
+// from the environment or web/.env.local (git ignores .env*; quote the
+// values there: an unquoted # starts a comment). Never in a build: a token
+// stays on the machine that serves the page.
 //
 // The guest GL renderer (virgl.mjs and virgl.wasm, only with the page's GL
 // option) and the Vulkan translator (kwvk-naga.wasm, only with the Vulkan
@@ -54,7 +60,7 @@ import { copyFile, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 import { nitro } from "nitro/vite";
 import { pageSource, servedName } from "./scripts/kernel.ts";
 import { kernelPlugin } from "./scripts/kernel-plugin.ts";
@@ -188,9 +194,11 @@ export default defineConfig({
 			// __KW_BUILD__ reads the base's banner, so the kernel is picked (and
 			// fetched) first, before the build resolves anything.
 			name: "unkernel:build-info",
-			async config(_, { command }) {
+			async config(_, { command, mode }) {
 				const wisp = (process.env.KW_WISP ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp) } };
+				const env = { ...loadEnv(mode, import.meta.dirname, "KW_"), ...process.env };
+				const machines = command === "serve" ? { head: (env.KW_HEAD ?? "").trim(), machineuse: (env.KW_MACHINEUSE ?? "").replaceAll("\\n", "\n").trim() } : { head: "", machineuse: "" };
+				return { define: { __KW_BUILD__: JSON.stringify(await buildInfo(command === "serve")), __KW_WISP__: JSON.stringify(wisp), __KW_DEV_MACHINES__: JSON.stringify(machines) } };
 			},
 		},
 		// src/sdk.ts's kernelUrl and kernelSmpUrl, glUrl and vkShaderUrl, and

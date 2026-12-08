@@ -227,7 +227,9 @@
 //   head=<url>                         saved only (Machines, machines.ts): a kwhead (node/head/README.md,
 //                                      its URL with #token=…) whose machines this load uses, each as
 //                                      machineuse= says ("NAME [CORES] [gpu]" per line; none: no cores,
-//                                      no GPU): they join node='s (boot.ts)
+//                                      no GPU): they join node='s (boot.ts). The dev server's
+//                                      KW_HEAD and KW_MACHINEUSE (vite.config.ts) are the
+//                                      defaults where none is saved
 //   node=<url>[ <cores>][ gpu]\n...     saved only (Machines: a machine's window, machines.ts; a URL parameter is ignored,
 //                                      as a link must not send the guest's memory to another
 //                                      machine): resource machines, one per line, each a kwnode
@@ -743,6 +745,12 @@ export const isMobile = (): boolean => isCoarse() || isMobileUA();
 export function readConfig(search: string = location.search, saved: Record<string, string> = loadSettings()): Config {
 	const url = new URLSearchParams(search);
 	const params = new URLSearchParams(saved);
+	// The dev server's machines (KW_HEAD, KW_MACHINEUSE; vite.config.ts) where nothing is saved.
+	const dev = typeof __KW_DEV_MACHINES__ === "undefined" ? null : __KW_DEV_MACHINES__;
+	if (dev?.head && !params.has("head")) {
+		params.set("head", dev.head);
+		if (dev.machineuse && !params.has("machineuse")) params.set("machineuse", dev.machineuse);
+	}
 	for (const k of SETTING_NAMES) if (url.has(k) && !SAVED_ONLY.includes(k)) params.set(k, url.get(k)!);
 	if (params.get("net") === "0") params.set("wisp", "0");
 	params.delete("net");
