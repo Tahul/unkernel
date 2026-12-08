@@ -27,12 +27,14 @@
 // from script (autofill, the browser tests), and the store would miss it. A
 // check box stores its data-on or data-off value, so the options keep the
 // values nextSettings() reads.
-import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { AUTO_SUSPEND_CHOICES, autoSuspendLabel } from "../autosuspend.ts";
 import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, GL_DISTROS, VK_DISTROS, ZRAM_AUTO_MAX_MIB, swapDefault, swapFileMiB } from "../config.ts";
-import { formatNodes, joinNodeUrl, nodeBlocker, parseNodes, splitNodeUrl, type NodeEntry } from "../nodes.ts";
-import { capitalize } from "../format.ts";
+import { formatNodes, joinNodeUrl, nodeBlocker, parseNodes, probeVolumes, splitNodeUrl, type NodeEntry, type NodeVolumeRow } from "../nodes.ts";
+import { KwNode } from "../sdk.ts";
+import { capitalize, fmtSize } from "../format.ts";
 import { KW } from "../kw.ts";
+import { macNodes$, setMacApps, showMacApps } from "../macapps.ts";
 import { useStore, type Options as Opts } from "../store.ts";
 import { autoFont } from "../ui.ts";
 import { chooseExitNode } from "../tailscale.ts";
@@ -316,10 +318,85 @@ function ResourceMachines() {
 			<div>
 				<button id="opt-node-add" type="button" className="btn btn-sm" onClick={() => setRows([...rows, { url: "", cores: "", gpu: false }])}>Add a machine</button>
 			</div>
+			<NodeVolumes />
+			<NodeMacApps />
 			<small id="opt-node-note" className={`text-[11.5px] ${cfg.node && cfg.nodeWhy ? "text-err" : "text-faint"}`}>
 				{cfg.node && cfg.nodeWhy ? `This boot: ${cfg.nodeWhy}.`
 					: "kwnodes (node/README.md): their cores as CPUs after these, in order (taskset runs work there), their memory as swap. GPU: the first ticked machine offering each renders guest Vulkan and GL, and its nvidia-smi is the guest's; this browser renders what none offers. A machine that does not answer within 3 s is left out of the boot. They see what runs there; each one's allow_origins must list this page."}
 			</small>
+		</fieldset>
+	);
+}
+
+/** The resource machines' volumes, as they answer now (probeVolumes()), for the guest's mounts and its data disk. */
+export function useNodeVolumes(): NodeVolumeRow[] | null {
+	const o = useStore((s) => s.options);
+	const [rows, setRows] = useState<NodeVolumeRow[] | null>(null);
+	useEffect(() => {
+		let gone = false;
+		const nodes = parseNodes(o.node).filter((n) => n.url.trim() && !nodeBlocker(n.url.trim()));
+		void probeVolumes(nodes, KwNode.connect).then((r) => gone || setRows(r));
+		return () => { gone = true; };
+	}, [o.node]);
+	return rows;
+}
+
+/**
+ * Volumes (volumes=, voloff=; node/README.md, Volumes): each machine's, mounted in the guest at its
+ * path or /mnt/NODE/NAME, each with a switch. A block volume that another guest holds says who.
+ */
+function NodeVolumes() {
+	const o = useStore((s) => s.options);
+	const vols = useNodeVolumes();
+	const off = new Set(o.voloff.split(",").map((v) => v.trim()).filter(Boolean));
+	if (!vols?.length) return null;
+	const toggle = (id: string, on: boolean) => {
+		if (on) off.delete(id);
+		else off.add(id);
+		KW.ui!.setOption("voloff", [...off].join(","));
+	};
+	return (
+		<fieldset className="mt-1 flex flex-col gap-1" aria-describedby="opt-vol-note">
+			<legend className="mb-1 text-[11.5px] text-faint">
+				<label><input id="opt-volumes" type="checkbox" checked={o.volumes === "on"} onChange={(e) => KW.ui!.setOption("volumes", e.target.checked ? "on" : "off")} /> Volumes</label>
+			</legend>
+			{vols.map((v) => {
+				const id = `${v.node}:${v.name}`;
+				const data = o.datanode === id;
+				return (
+					<label key={id} className="flex items-center gap-2 text-[12.5px]">
+						<input type="checkbox" disabled={o.volumes !== "on" || data} checked={!off.has(id)} onChange={(e) => toggle(id, e.target.checked)} />
+						<span className="font-mono">{id}</span>
+						<span className="text-faint">{v.mode === "shared" ? "shared" : `block, ${fmtSize(v.size)}`} at {data ? "/data (the data disk)" : v.path || `/mnt/${v.node}/${v.name}`}{v.holder && !data ? `, in use by ${v.holder}` : ""}</span>
+					</label>
+				);
+			})}
+			<small id="opt-vol-note" className="text-[11.5px] text-faint">Shared: every guest of the machine sees the same files, changes at once. Block: an ext4 disk this guest holds alone, its reads and writes kept in this browser (a quarter of its quota) across boots.</small>
+		</fieldset>
+	);
+}
+
+/**
+ * macOS apps and simulators (macapps.ts; node/DISPLAY.md): per machine that shows them, a switch
+ * (applied at once, kept in this browser) and its Applications window.
+ */
+function NodeMacApps() {
+	const macs = useSyncExternalStore(macNodes$.subscribe, macNodes$.get);
+	if (!macs.length) return null;
+	return (
+		<fieldset className="mt-1 flex flex-col gap-1" aria-describedby="opt-mac-note">
+			<legend className="mb-1 text-[11.5px] text-faint">macOS apps</legend>
+			{macs.map((m) => (
+				<div key={m.node} className="flex items-center gap-2 text-[12.5px]">
+					<label className="flex items-center gap-1.5">
+						<input id={`opt-mac-${m.node}`} type="checkbox" checked={m.enabled} onChange={(e) => setMacApps(m.node, e.target.checked)} />
+						<span className="font-mono">{m.node}</span>
+					</label>
+					<span className={m.state === "error" ? "text-err" : "text-faint"}>{m.state === "on" ? `on, over ${m.transport}` : m.state === "error" ? m.error : m.state}</span>
+					{m.enabled && <button type="button" className="btn btn-sm" onClick={() => showMacApps(m.node)}>Applications</button>}
+				</div>
+			))}
+			<small id="opt-mac-note" className="text-[11.5px] text-faint">Its apps and simulators as windows of this desktop, on a display of their own on the Mac; they keep running across reloads.</small>
 		</fieldset>
 	);
 }

@@ -17,7 +17,7 @@
 //! writes; `fd` is closed only after `done` is set under it.
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
 const proto = @import("proto.zig");
 const exec = @import("exec.zig");
 const config = @import("config.zig");
@@ -39,11 +39,11 @@ pub const Relay = struct {
     target: []u8,
     /// A SERVICE stream (its ERROR says so).
     service: bool,
-    /// An eventfd: queued bytes, a half-close or the hangup.
-    wake: linux.fd_t,
+    /// Queued bytes, a half-close or the hangup.
+    wake: os.Wake,
     mutex: std.Io.Mutex = .init,
     /// The target's socket once connected (-1 before).
-    fd: linux.fd_t = -1,
+    fd: os.fd_t = -1,
     /// Client bytes not yet written: queue.items[at..].
     queue: std.ArrayList(u8) = .empty,
     at: usize = 0,
@@ -54,18 +54,18 @@ pub const Relay = struct {
     done: bool = false,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, sink: exec.Sink, chan: u16, target: []const u8, service: bool) !*Relay {
-        const fd: linux.fd_t = @intCast(try sys(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK)));
-        errdefer _ = linux.close(fd);
+        const wake = try os.Wake.init(false);
+        errdefer wake.deinit();
         const owned = try gpa.dupe(u8, target);
         errdefer gpa.free(owned);
         const r = try gpa.create(Relay);
-        r.* = .{ .gpa = gpa, .io = io, .sink = sink, .chan = chan, .target = owned, .service = service, .wake = fd };
+        r.* = .{ .gpa = gpa, .io = io, .sink = sink, .chan = chan, .target = owned, .service = service, .wake = wake };
         return r;
     }
 
     /// After `run` returned (or if it never ran).
     pub fn destroy(r: *Relay) void {
-        _ = linux.close(r.wake);
+        r.wake.deinit();
         r.queue.deinit(r.gpa);
         r.gpa.free(r.target);
         r.gpa.destroy(r);
@@ -78,8 +78,8 @@ pub const Relay = struct {
         defer r.mutex.unlock(r.io);
         if (r.done or r.hup or r.shut_wr) return;
         if (r.fd >= 0 and r.pending() == 0) {
-            const rc = linux.write(r.fd, rest.ptr, rest.len);
-            if (linux.errno(rc) == .SUCCESS) rest = rest[rc..];
+            const rc = os.write(r.fd, rest.ptr, rest.len);
+            if (os.errno(rc) == .SUCCESS) rest = rest[rc..];
             // Other errors: the relay's thread reads them as the end.
         }
         if (rest.len == 0) return;
@@ -113,8 +113,7 @@ pub const Relay = struct {
     }
 
     fn poke(r: *Relay) void {
-        const one: u64 = 1;
-        _ = linux.write(r.wake, std.mem.asBytes(&one), 8);
+        r.wake.poke();
     }
 
     fn sendHeader(r: *Relay, t: proto.Type) void {
@@ -144,7 +143,7 @@ pub const Relay = struct {
         r.pump();
         r.sendHeader(.close);
         r.finish();
-        _ = linux.close(fd);
+        _ = os.close(fd);
     }
 
     fn finish(r: *Relay) void {
@@ -153,20 +152,20 @@ pub const Relay = struct {
         r.mutex.unlock(r.io);
     }
 
-    fn connect(r: *Relay) !linux.fd_t {
+    fn connect(r: *Relay) !os.fd_t {
         var sa: Sockaddr = try .parse(r.target);
-        const fd: linux.fd_t = @intCast(try sys(linux.socket(sa.family(), linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0)));
-        errdefer _ = linux.close(fd);
-        const rc = linux.connect(fd, sa.ptr(), sa.len);
-        switch (linux.errno(rc)) {
+        const fd: os.fd_t = @intCast(try sys(os.socket(sa.family(), os.SOCK.STREAM | os.SOCK.NONBLOCK | os.SOCK.CLOEXEC, 0)));
+        errdefer _ = os.close(fd);
+        const rc = os.connect(fd, sa.ptr(), sa.len);
+        switch (os.errno(rc)) {
             .SUCCESS => {},
             .INPROGRESS => {
-                var pfd = [2]linux.pollfd{ .{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }, .{ .fd = r.wake, .events = linux.POLL.IN, .revents = 0 } };
+                var pfd = [2]os.pollfd{ .{ .fd = fd, .events = os.POLL.OUT, .revents = 0 }, .{ .fd = r.wake.rd, .events = os.POLL.IN, .revents = 0 } };
                 const deadline = std.Io.Clock.awake.now(r.io).toNanoseconds() + connect_timeout_ms * std.time.ns_per_ms;
                 while (pfd[0].revents == 0) {
                     const left = deadline - std.Io.Clock.awake.now(r.io).toNanoseconds();
                     if (left <= 0) return error.Timeout;
-                    _ = linux.poll(&pfd, 2, @intCast(@divTrunc(left, std.time.ns_per_ms) + 1));
+                    _ = os.poll(&pfd, 2, @intCast(@divTrunc(left, std.time.ns_per_ms) + 1));
                     if (pfd[1].revents != 0) {
                         r.mutex.lockUncancelable(r.io);
                         const hup = r.hup;
@@ -177,19 +176,18 @@ pub const Relay = struct {
                     }
                 }
                 var err: c_int = 0;
-                var len: linux.socklen_t = @sizeOf(c_int);
-                _ = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, std.mem.asBytes(&err), &len);
+                var len: os.socklen_t = @sizeOf(c_int);
+                _ = os.getsockopt(fd, os.SOL.SOCKET, os.SO.ERROR, std.mem.asBytes(&err), &len);
                 if (err != 0) return error.ConnectionRefused;
             },
             else => return error.ConnectionRefused,
         }
-        if (sa.family() != linux.AF.UNIX) transport.setNoDelay(fd);
+        if (sa.family() != os.AF.UNIX) transport.setNoDelay(fd);
         return fd;
     }
 
     fn drainWake(r: *Relay) void {
-        var c: u64 = 0;
-        _ = linux.read(r.wake, std.mem.asBytes(&c), 8);
+        r.wake.drain();
     }
 
     /// Target -> client as it comes; the queue -> target as the target takes it.
@@ -205,20 +203,20 @@ pub const Relay = struct {
             r.mutex.unlock(r.io);
             if (hup) return;
             if (shut_now) {
-                _ = linux.shutdown(r.fd, linux.SHUT.WR);
+                _ = os.shutdown(r.fd, os.SHUT.WR);
                 shut_done = true;
             }
-            var pfd = [2]linux.pollfd{
-                .{ .fd = r.fd, .events = linux.POLL.IN | @as(i16, if (want_out) linux.POLL.OUT else 0), .revents = 0 },
-                .{ .fd = r.wake, .events = linux.POLL.IN, .revents = 0 },
+            var pfd = [2]os.pollfd{
+                .{ .fd = r.fd, .events = os.POLL.IN | @as(i16, if (want_out) os.POLL.OUT else 0), .revents = 0 },
+                .{ .fd = r.wake.rd, .events = os.POLL.IN, .revents = 0 },
             };
-            _ = linux.poll(&pfd, 2, -1);
+            _ = os.poll(&pfd, 2, -1);
             if (pfd[1].revents != 0) r.drainWake();
             const ev = pfd[0].revents;
-            if (ev & linux.POLL.OUT != 0) r.writeQueue();
-            if (ev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) {
-                const rc = linux.read(r.fd, frame[4..].ptr, chunk);
-                switch (linux.errno(rc)) {
+            if (ev & os.POLL.OUT != 0) r.writeQueue();
+            if (ev & (os.POLL.IN | os.POLL.HUP | os.POLL.ERR) != 0) {
+                const rc = os.read(r.fd, frame[4..].ptr, chunk);
+                switch (os.errno(rc)) {
                     .SUCCESS => if (rc == 0) return,
                     .AGAIN, .INTR => continue,
                     else => return,
@@ -232,8 +230,8 @@ pub const Relay = struct {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         const rest = r.queue.items[r.at..];
-        const rc = linux.write(r.fd, rest.ptr, rest.len);
-        switch (linux.errno(rc)) {
+        const rc = os.write(r.fd, rest.ptr, rest.len);
+        switch (os.errno(rc)) {
             .SUCCESS => r.at += rc,
             .AGAIN, .INTR => return,
             // The target is gone: its read side says so next.
@@ -256,14 +254,14 @@ pub const Relay = struct {
 
 /// A target's socket address.
 const Sockaddr = struct {
-    storage: linux.sockaddr.storage = undefined,
-    len: linux.socklen_t = 0,
+    storage: os.sockaddr.storage = undefined,
+    len: os.socklen_t = 0,
 
     fn parse(target: []const u8) !Sockaddr {
         var s: Sockaddr = .{};
         if (std.mem.startsWith(u8, target, "unix:")) {
             const path = target[5..];
-            var un: linux.sockaddr.un = .{ .path = @splat(0) };
+            var un: os.sockaddr.un = .{ .path = @splat(0) };
             if (path.len == 0 or path.len >= un.path.len) return error.BadAddress;
             @memcpy(un.path[0..path.len], path);
             s.set(&un);
@@ -272,8 +270,8 @@ const Sockaddr = struct {
         const hp = config.splitHostPort(target) orelse return error.BadAddress;
         const ip = std.Io.net.IpAddress.parse(hp.host, hp.port) catch return error.BadAddress;
         switch (ip) {
-            .ip4 => |a| s.set(&linux.sockaddr.in{ .port = std.mem.nativeToBig(u16, a.port), .addr = @bitCast(a.bytes) }),
-            .ip6 => |a| s.set(&linux.sockaddr.in6{ .port = std.mem.nativeToBig(u16, a.port), .flowinfo = a.flow, .addr = a.bytes, .scope_id = a.interface.index }),
+            .ip4 => |a| s.set(&os.sockaddr.in{ .port = std.mem.nativeToBig(u16, a.port), .addr = @bitCast(a.bytes) }),
+            .ip6 => |a| s.set(&os.sockaddr.in6{ .port = std.mem.nativeToBig(u16, a.port), .flowinfo = a.flow, .addr = a.bytes, .scope_id = a.interface.index }),
         }
         return s;
     }
@@ -288,20 +286,20 @@ const Sockaddr = struct {
         return s.storage.family;
     }
 
-    fn ptr(s: *const Sockaddr) *const linux.sockaddr {
+    fn ptr(s: *const Sockaddr) *const os.sockaddr {
         return @ptrCast(&s.storage);
     }
 };
 
 test "socket addresses of targets" {
     const v4 = try Sockaddr.parse("tcp:127.0.0.1:7443");
-    try std.testing.expectEqual(linux.AF.INET, v4.family());
-    try std.testing.expectEqual(@sizeOf(linux.sockaddr.in), v4.len);
-    const in: *const linux.sockaddr.in = @ptrCast(@alignCast(&v4.storage));
+    try std.testing.expectEqual(os.AF.INET, v4.family());
+    try std.testing.expectEqual(@sizeOf(os.sockaddr.in), v4.len);
+    const in: *const os.sockaddr.in = @ptrCast(@alignCast(&v4.storage));
     try std.testing.expectEqual(std.mem.nativeToBig(u16, 7443), in.port);
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, @as([4]u8, @bitCast(in.addr)));
-    try std.testing.expectEqual(linux.AF.INET6, (try Sockaddr.parse("[::1]:80")).family());
-    try std.testing.expectEqual(linux.AF.UNIX, (try Sockaddr.parse("unix:/run/x.sock")).family());
+    try std.testing.expectEqual(os.AF.INET6, (try Sockaddr.parse("[::1]:80")).family());
+    try std.testing.expectEqual(os.AF.UNIX, (try Sockaddr.parse("unix:/run/x.sock")).family());
     for ([_][]const u8{ "unix:", "tcp:localhost:80", "tcp:1.2.3.4", "tcp:1.2.3.4:99999", "" }) |t|
         try std.testing.expectError(error.BadAddress, Sockaddr.parse(t));
     const long: [200]u8 = @splat('a');
@@ -347,16 +345,16 @@ test "a hangup ends a connect that hangs at once" {
 test "bytes both ways through a unix socket, fed before the connect ends; CLOSE at the target's end" {
     const gpa = std.testing.allocator;
     var path_buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&path_buf, "/tmp/kwnode-relay-test-{d}.sock", .{linux.getpid()});
+    const path = try std.fmt.bufPrintZ(&path_buf, "/tmp/kwnode-relay-test-{d}.sock", .{os.getpid()});
     const target = try std.fmt.allocPrint(gpa, "unix:{s}", .{path});
     defer gpa.free(target);
     const sa: Sockaddr = try .parse(target);
-    _ = linux.unlink(path);
-    defer _ = linux.unlink(path);
-    const lfd: linux.fd_t = @intCast(try sys(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)));
-    defer _ = linux.close(lfd);
-    _ = try sys(linux.bind(lfd, sa.ptr(), sa.len));
-    _ = try sys(linux.listen(lfd, 1));
+    _ = os.unlink(path);
+    defer _ = os.unlink(path);
+    const lfd: os.fd_t = @intCast(try sys(os.socket(os.AF.UNIX, os.SOCK.STREAM | os.SOCK.CLOEXEC, 0)));
+    defer _ = os.close(lfd);
+    _ = try sys(os.bind(lfd, sa.ptr(), sa.len));
+    _ = try sys(os.listen(lfd, 1));
     var cap: Capture = .{};
     defer cap.deinit();
     const r = try Relay.create(gpa, std.testing.io, cap.sink(), 0x101, target, false);
@@ -364,19 +362,19 @@ test "bytes both ways through a unix socket, fed before the connect ends; CLOSE 
     // Queued: no socket yet.
     r.feed("hello ");
     const t = try std.Thread.spawn(.{}, Relay.run, .{r});
-    const cfd: linux.fd_t = @intCast(try sys(linux.accept(lfd, null, null)));
+    const cfd: os.fd_t = @intCast(try sys(os.accept(lfd, null, null)));
     r.feed("world");
     r.closeWrite();
     var got: [64]u8 = undefined;
     var n: usize = 0;
     while (true) {
-        const rc = linux.read(cfd, got[n..].ptr, got.len - n);
-        if (rc == 0 or linux.errno(rc) != .SUCCESS) break;
+        const rc = os.read(cfd, got[n..].ptr, got.len - n);
+        if (rc == 0 or os.errno(rc) != .SUCCESS) break;
         n += rc;
     }
     try std.testing.expectEqualStrings("hello world", got[0..n]);
-    _ = linux.write(cfd, "back", 4);
-    _ = linux.close(cfd);
+    _ = os.write(cfd, "back", 4);
+    _ = os.close(cfd);
     t.join();
     const f = cap.frames.items;
     try std.testing.expectEqual(3, f.len);

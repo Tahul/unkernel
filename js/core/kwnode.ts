@@ -28,10 +28,11 @@ const T = {
 	blkRead: 0x30, blkData: 0x31, blkWrite: 0x32, blkDone: 0x33, blkDiscard: 0x34, blkReadz: 0x35, blkDataz: 0x36, blkWritez: 0x37,
 	open: 0x20, opened: 0x21, data: 0x22, close: 0x23,
 	stats: 0x40, statsReply: 0x41,
+	volumes: 0x50, volumeList: 0x51, claim: 0x52, claimed: 0x53, vread: 0x54, vdata: 0x55, vwrite: 0x56, vdone: 0x57, vflush: 0x58, vdiscard: 0x59, release: 0x5a,
 } as const;
 /** node/PROTOCOL.md's frame names by type (blkReadz: BLK_READZ). */
 const NAMES = new Map<number, string>(Object.entries(T).map(([k, v]) => [v, k.replace(/[A-Z]/g, (c) => `_${c}`).toUpperCase()]));
-const KIND = { vk: 1, gl: 2, smi: 3, frames: 4, exec: 5, service: 6 } as const;
+const KIND = { vk: 1, gl: 2, smi: 3, frames: 4, exec: 5, service: 6, watch: 7, display: 8 } as const;
 type StreamKind = keyof typeof KIND;
 const EVENT = [T.event];
 /** Stream channels start above the cores' (a guest has at most 32 CPUs). */
@@ -49,7 +50,7 @@ const DRAIN_POLL_MS = 4;
  * (KIND) its DATA as per frame type.
  */
 const C_RUNS = 256 * 4, C_RUN_MS = C_RUNS + 1, C_SWAP_READ = C_RUNS + 2, C_SWAP_WRITE = C_RUNS + 3, C_STREAMS = C_RUNS + 4;
-export const KWNODE_COUNTERS = C_STREAMS + 6 * 4;
+export const KWNODE_COUNTERS = C_STREAMS + 8 * 4;
 const streamAt = (kind: number) => C_STREAMS + (kind - 1) * 4;
 
 /** Frames (or a stream's DATA) one way and the other, from the client's side. */
@@ -102,7 +103,11 @@ export interface KwNodeOffer {
 	exec: boolean;
 	/** Its programs see the GPU (node/README.md, Native GPU apps). */
 	execGpu: boolean;
-	executor: "native" | "wasmtime";
+	/** Volumes (KwNode.volumes(); node/README.md, Volumes). */
+	volumes: boolean;
+	/** macOS apps and simulators on DISPLAY streams (node/DISPLAY.md). */
+	display: boolean;
+	executor: "native" | "wasmtime" | "hvf";
 }
 
 export interface KwNodeLease {
@@ -159,6 +164,32 @@ export interface KwNodeStats {
 	total: Record<string, KwNodeStatsCount>;
 }
 
+/** A volume of the node (VOLUME_LIST; node/PROTOCOL.md, Volumes). */
+export interface KwNodeVolume {
+	name: string;
+	/** shared: files that every guest sees (mounted over NFS); block: a disk one guest at a time claims. */
+	mode: "shared" | "block";
+	/** Bytes: a block volume's, a shared one's file system's. */
+	size: number;
+	used: number;
+	/** Where the node's configuration mounts it in a guest; empty: /mnt/NODE/NAME. */
+	path: string;
+	/** A shared volume's NFS path. */
+	export: string;
+	/** Who holds a block volume now (empty: free). */
+	holder: string;
+}
+
+/** A block volume claimed (CLAIMED). */
+export interface KwNodeClaim {
+	handle: number;
+	key: bigint;
+	size: number;
+	/** The image's identity, and its generation: a cache of it is valid while both are those it cached under. */
+	image: bigint;
+	generation: bigint;
+}
+
 export class KwNodeError extends Error {
 	/** The node's error code (node/PROTOCOL.md, ERROR); 0 for transport failures. */
 	readonly code: number;
@@ -199,6 +230,9 @@ class Writer {
 	}
 	u64(v: number): this {
 		return this.u32(v % 2 ** 32).u32(Math.floor(v / 2 ** 32));
+	}
+	u64big(v: bigint): this {
+		return this.u32(Number(v & 0xffffffffn)).u32(Number((v >> 32n) & 0xffffffffn));
 	}
 	str(s: string): this {
 		const b = new TextEncoder().encode(s);
@@ -280,7 +314,7 @@ async function pipeBytes(b: Uint8Array<ArrayBuffer>, t: CompressionStream | Deco
  * the non-zero pages and a codec byte, then those pages, deflate-raw when
  * that is smaller. `data` is copied before the first await.
  */
-export async function packPages(data: Uint8Array): Promise<Uint8Array[]> {
+export async function packPages(data: Uint8Array, deflate = true): Promise<Uint8Array[]> {
 	const n = data.length / PAGE;
 	const head = new Uint8Array(((n + 7) >> 3) + 1);
 	const words = data.byteOffset % 4 === 0 ? new Uint32Array(data.buffer, data.byteOffset, data.length >> 2) : null;
@@ -298,6 +332,10 @@ export async function packPages(data: Uint8Array): Promise<Uint8Array[]> {
 		}
 	}
 	if (!live.length) return [head];
+	if (!deflate) {
+		head[head.length - 1] = CODEC_STORED;
+		return [head, ...live.map((p) => data.subarray(p * PAGE, (p + 1) * PAGE))];
+	}
 	const raw = new Uint8Array(live.length * PAGE);
 	live.forEach((p, k) => raw.set(data.subarray(p * PAGE, (p + 1) * PAGE), k * PAGE));
 	const z = await pipeBytes(raw, new CompressionStream("deflate-raw"));
@@ -438,7 +476,7 @@ export class KwNode {
 		const offer: KwNodeOffer = {
 			cores, ramBytes, name: r.str(), arch: r.str(),
 			gpuVk: !!(flags & 1), gpuGl: !!(flags & 2), gpuSmi: !!(flags & 16), gpuFrames: !!(flags & 32),
-			services: !!(flags & 128), exec: !!(flags & 256), execGpu: !!(flags & 512), executor: flags & 8 ? "wasmtime" : "native",
+			services: !!(flags & 128), exec: !!(flags & 256), execGpu: !!(flags & 512), volumes: !!(flags & 1024), display: !!(flags & 4096), executor: flags & 2048 ? "hvf" : flags & 8 ? "wasmtime" : "native",
 		};
 		const node = new KwNode(ws, offer, net, opts.counters ?? new Float64Array(KWNODE_COUNTERS));
 		node.#c[T.hello * 4]!++;
@@ -537,7 +575,7 @@ export class KwNode {
 			this.#dirty.get(chan)?.(f);
 			return;
 		}
-		if (t === T.blkData || t === T.blkDataz || t === T.blkDone) {
+		if (t === T.blkData || t === T.blkDataz || t === T.blkDone || t === T.vdata || t === T.vdone) {
 			const id = new DataView(f.buffer, f.byteOffset + 4, 4).getUint32(0, true);
 			const w = this.#blkWait.get(id);
 			this.#blkWait.delete(id);
@@ -680,6 +718,77 @@ export class KwNode {
 		return this.#blk(T.blkDiscard, off, len);
 	}
 
+	/** The node's volumes (OFFER bit 10). */
+	async volumes(): Promise<KwNodeVolume[]> {
+		const r = new Reader(await this.#request(new Writer(T.volumes, 0).bytes(), [T.volumeList]));
+		const out: KwNodeVolume[] = [];
+		for (let n = r.u16(); n > 0; n--) {
+			out.push({ name: r.str(), mode: r.u8() ? "block" : "shared", size: r.u64(), used: r.u64(), path: r.str(), export: r.str(), holder: r.str() });
+		}
+		return out;
+	}
+
+	/** Claims block volume `name` (`key` 0n: a new claim; a claim's key resumes it). Rejects with code 3 while another holds it. */
+	async claim(name: string, client: bigint, key: bigint, holder: string): Promise<KwNodeClaim> {
+		const f = await this.#request(new Writer(T.claim, 0).str(name).u64big(client).u64big(key).str(holder).bytes(), [T.claimed]);
+		const r = new Reader(f);
+		return { handle: r.u16(), key: r.u64big(), size: r.u64(), image: r.u64big(), generation: r.u64big() };
+	}
+
+	/** Gives claim `handle` up at once. */
+	release(handle: number): void {
+		if (!this.#closed) this.#send(new Writer(T.release, 0).u16(handle).bytes());
+	}
+
+	/** Sends a volume request (`head` after its id) with `body`; resolves with its answer after the status, or rejects with the errno. */
+	#vio(t: number, head: (w: Writer) => Writer, body: readonly Uint8Array[] = []): Promise<Uint8Array> {
+		const id = this.#blkId = (this.#blkId + 1) >>> 0;
+		const h = head(new Writer(t, 0).u32(id)).bytes();
+		let frame = h;
+		if (body.length) {
+			frame = new Uint8Array(body.reduce((n, b) => n + b.length, h.length));
+			frame.set(h);
+			let o = h.length;
+			for (const b of body) {
+				frame.set(b, o);
+				o += b.length;
+			}
+		}
+		return new Promise<Uint8Array>((resolve, reject) => {
+			this.#blkWait.set(id, { resolve, reject });
+			try {
+				this.#send(frame);
+			} catch (e) {
+				this.#blkWait.delete(id);
+				reject(e as Error);
+			}
+		}).then((f) => {
+			const status = new DataView(f.buffer, f.byteOffset + 8, 4).getInt32(0, true);
+			if (status) throw new KwNodeError(`kwnode: volume I/O failed (errno ${-status})`, -status);
+			return f.subarray(12);
+		});
+	}
+
+	/** @internal Reads `len` bytes at `off` of claim `handle` (4 KiB multiples); `deflate`: the node may compress them. */
+	vread(handle: number, off: number, len: number, deflate: boolean): Promise<Uint8Array> {
+		return this.#vio(T.vread, (w) => w.u16(handle).u64(off).u32(len).u8(deflate ? 1 : 0)).then((p) => unpackPages(p, len));
+	}
+
+	/** @internal Writes `packed` (packPages() of `len` bytes) at `off`. */
+	vwrite(handle: number, off: number, len: number, packed: readonly Uint8Array[]): Promise<unknown> {
+		return this.#vio(T.vwrite, (w) => w.u16(handle).u64(off).u32(len), packed);
+	}
+
+	/** @internal Resolves once the volume's image is on the node's stable storage. */
+	vflush(handle: number): Promise<unknown> {
+		return this.#vio(T.vflush, (w) => w.u16(handle));
+	}
+
+	/** @internal */
+	vdiscard(handle: number, off: number, len: number): Promise<unknown> {
+		return this.#vio(T.vdiscard, (w) => w.u16(handle).u64(off).u64(len));
+	}
+
 	/** @internal Stops core `chan`'s RUN: it ends with KW_EV_INTERRUPT. */
 	interrupt(chan: number): void {
 		if (!this.#closed) this.#send(new Writer(T.interrupt, chan).bytes());
@@ -691,8 +800,9 @@ export class KwNode {
 	 * TCP service `name` of its `services` (service; ERROR 7 if it has none
 	 * of that name).
 	 */
-	async openStream(kind: Exclude<StreamKind, "service" | "exec">): Promise<KwNodeStream>;
-	async openStream(kind: "service", name: string): Promise<KwNodeStream>;
+	async openStream(kind: Exclude<StreamKind, "service" | "exec" | "watch">): Promise<KwNodeStream>;
+	/** service: TCP service `name`; watch: shared volume `name`'s changes (node/PROTOCOL.md, Volumes). */
+	async openStream(kind: "service" | "watch", name: string): Promise<KwNodeStream>;
 	/** exec: `request` (the program's request, node/PROTOCOL.md) goes right behind the OPEN, not a round trip later. */
 	async openStream(kind: "exec", request?: Uint8Array): Promise<KwNodeStream>;
 	async openStream(kind: StreamKind, arg?: string | Uint8Array): Promise<KwNodeStream> {
@@ -757,7 +867,7 @@ export class KwNode {
 			}
 		};
 		const open = new Writer(T.open, chan).u8(KIND[kind]);
-		if (kind === "service") open.str(arg as string);
+		if (kind === "service" || kind === "watch") open.str(arg as string);
 		this.#send(open.bytes());
 		// The node takes an EXEC's DATA at once (its program exists before OPENED; a refused OPEN drops it).
 		if (kind === "exec" && arg instanceof Uint8Array) sendData(arg);

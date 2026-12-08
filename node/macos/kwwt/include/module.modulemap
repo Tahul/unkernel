@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+
+// The C module of kwwt (`import CKWWT`). The link lines are what the Rust
+// static library needs (`--print native-static-libs`); clang autolinks them
+// into whatever imports the module, so no linker flags are needed in SwiftPM.
+module CKWWT {
+    header "kwwt.h"
+    link framework "Security"
+    link framework "CoreFoundation"
+    link "iconv"
+    export *
+}

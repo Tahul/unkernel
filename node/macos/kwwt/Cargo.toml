@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+
+[package]
+name = "kwwt"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+# staticlib for kwdisplay (Swift); rlib so examples/echo can call the C ABI.
+# build.sh builds the staticlib on its own, the only way it gets LTO.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+wtransport = { version = "0.7.2", features = ["quinn", "self-signed"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+# A panic must never unwind into Swift: abort instead.
+panic = "abort"
+strip = "debuginfo"

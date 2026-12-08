@@ -44,6 +44,17 @@ pub const Type = enum(u8) {
     close = 0x23,
     stats = 0x40,
     stats_reply = 0x41,
+    volumes = 0x50,
+    volume_list = 0x51,
+    claim = 0x52,
+    claimed = 0x53,
+    vread = 0x54,
+    vdata = 0x55,
+    vwrite = 0x56,
+    vdone = 0x57,
+    vflush = 0x58,
+    vdiscard = 0x59,
+    release = 0x5a,
     _,
 };
 
@@ -73,6 +84,12 @@ pub const offer_services: u32 = 1 << 7;
 pub const offer_exec: u32 = 1 << 8;
 /// EXEC programs see the GPU (node/README.md, Native GPU apps).
 pub const offer_exec_gpu: u32 = 1 << 9;
+/// Volumes (VOLUMES, CLAIM, V*; WATCH streams).
+pub const offer_volumes: u32 = 1 << 10;
+/// The cores run on the CPU itself (Hypervisor.framework; README.md, Executors).
+pub const offer_exec_hvf: u32 = 1 << 11;
+/// DISPLAY streams: macOS apps and simulators (node/DISPLAY.md).
+pub const offer_display: u32 = 1 << 12;
 
 /// Each leased core's page cache; the rest of a lease's memory is its swap store.
 pub const core_cache: u64 = 256 << 20;
@@ -85,7 +102,7 @@ pub const run_lazy: u32 = 1 << 1;
 pub const dirty_chunk: usize = 4 << 20;
 
 /// OPEN kinds.
-pub const Kind = enum(u8) { vk = 1, gl = 2, smi = 3, frames = 4, exec = 5, service = 6, _ };
+pub const Kind = enum(u8) { vk = 1, gl = 2, smi = 3, frames = 4, exec = 5, service = 6, watch = 7, display = 8, _ };
 
 /// Page permission byte (RUN pages).
 pub const perm_r: u8 = 1;

@@ -12,7 +12,7 @@
 //! not wait for Docker).
 
 const std = @import("std");
-const linux = std.os.linux;
+const os = @import("os.zig");
 const config = @import("config.zig");
 const log = @import("log.zig").log;
 
@@ -36,9 +36,12 @@ pub fn reap(services: []const config.Service, id: ?u32) void {
     t.detach();
 }
 
+/// sockaddr_un's path: 108 bytes on Linux, 104 on macOS.
+const max_path = @typeInfo(@FieldType(os.sockaddr.un, "path")).array.len;
+
 const Job = struct {
     id: ?u32,
-    path: [108]u8 = @splat(0),
+    path: [max_path]u8 = @splat(0),
 
     fn run(j: *Job) void {
         defer std.heap.page_allocator.destroy(j);
@@ -62,18 +65,18 @@ const Job = struct {
 };
 
 /// One HTTP/1.0 exchange on the unix socket at `path`: the body of a 2xx answer.
-fn request(a: std.mem.Allocator, path: *const [108]u8, req: []const u8) ![]const u8 {
-    const fd: linux.fd_t = @intCast(try sysErr(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)));
-    defer _ = linux.close(fd);
-    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = undefined };
+fn request(a: std.mem.Allocator, path: *const [max_path]u8, req: []const u8) ![]const u8 {
+    const fd: os.fd_t = @intCast(try sysErr(os.socket(os.AF.UNIX, os.SOCK.STREAM | os.SOCK.CLOEXEC, 0)));
+    defer _ = os.close(fd);
+    var addr: os.sockaddr.un = .{ .family = os.AF.UNIX, .path = undefined };
     @memcpy(addr.path[0..path.len], path);
-    _ = try sysErr(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
+    _ = try sysErr(os.connect(fd, @ptrCast(&addr), @sizeOf(os.sockaddr.un)));
     var at: usize = 0;
-    while (at < req.len) at += try sysErr(linux.write(fd, req[at..].ptr, req.len - at));
+    while (at < req.len) at += try sysErr(os.write(fd, req[at..].ptr, req.len - at));
     var out: std.ArrayList(u8) = .empty;
     var chunk: [16384]u8 = undefined;
     while (true) {
-        const n = try sysErr(linux.read(fd, &chunk, chunk.len));
+        const n = try sysErr(os.read(fd, &chunk, chunk.len));
         if (n == 0) break;
         if (out.items.len + n > 16 << 20) return error.TooLong;
         try out.appendSlice(a, chunk[0..n]);
@@ -85,7 +88,7 @@ fn request(a: std.mem.Allocator, path: *const [108]u8, req: []const u8) ![]const
 }
 
 fn sysErr(rc: usize) !usize {
-    return switch (linux.errno(rc)) {
+    return switch (os.errno(rc)) {
         .SUCCESS => rc,
         .NOENT, .CONNREFUSED => error.NoDocker,
         else => error.SystemCall,

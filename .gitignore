@@ -10,3 +10,6 @@ web/.vercel/
 web/kernel/
 web/public/distros/
 tmp/
+node/macos/kwwt/target/
+node/macos/kwwt/lib/
+node/macos/kwdisplay/.build/

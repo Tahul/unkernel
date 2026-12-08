@@ -103,6 +103,8 @@ export function acceptWebSocket(req: IncomingMessage, socket: Socket, head: Buff
 			}
 			// Clients mask every frame (RFC 6455, 5.1).
 			if (!masked) return fail(1002);
+			// Control frames are short and whole; a continuation needs a message open, a new message none (5.4, 5.5).
+			if (op >= 8 ? len > 125 || !fin : op === 0 ? !frags.length : frags.length > 0) return fail(1002);
 			if (len > ws.maxMessage) return fail(1009);
 			if (buf.length < off + 4 + len) return void (need = off + 4 + len);
 			const mask = buf.subarray(off, off + 4);

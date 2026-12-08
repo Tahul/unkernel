@@ -51,13 +51,14 @@ import { clearResumeRequest, setResumeRequest, takeResumeRequest } from "./ui.ts
 import { createTerminals, ctrlCInterrupts, pasteText, setTermFont, termText, TERM_OPTIONS } from "./wterms.ts";
 import { attachWayland, waylandApi } from "./wayland.ts";
 import { appsApi, openAppWindow } from "./kwapps.ts";
+import { macApi, onNodeDisplay } from "./macapps.ts";
 import { attachTailscale, onTailscaleEvent, tailscaleCheck, tailscaleSpec } from "./tailscale.ts";
 import { attachSerial } from "./serial.ts";
 import { attachBluetooth } from "./bluetooth.ts";
 import { attachUsb } from "./usb.ts";
 import { cameraIn, micIn, soundOut } from "./media.ts";
 import {
-	BootError, ConsoleRouter, KernelInstance, KwNode, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
+	BootError, ConsoleRouter, KernelInstance, KwNode, NodeVolumeDisk, prepareDataVolume, SnapshotCommitError, WorkerKernel, bundledBoot, createKernel,dataDiskInfo, fenceDataDisk, loadKernelModule, openDistroDisk, opfsAvailable, serveWasiPrograms, snapshotDiskMismatch,
 	type BlockDevice, type DataDiskBackend, type DistroDisk, type BootProgress, type DiskSpec, type DiskState, type DownloadProgress, type Kernel, type KernelHandle, type KernelSnapshot, type SnapshotHoldDecision,
 	type CameraColour, type GlStats, type VirglTotals,
 } from "./sdk.ts";
@@ -548,6 +549,36 @@ export function start(): void {
 		else auto.shown();
 	});
 	addEventListener("pagehide", () => { void KW.sync!(); });
+	/**
+	 * Moves the data disk to block volume NODE:NAME of a resource machine (Settings, Data disk): the
+	 * guest's disk synced, its content written there (kwnode refuses a volume that holds anything
+	 * but a fresh file system or a data disk), then the setting, and a reboot onto it. This browser's
+	 * copy is kept, never deleted.
+	 */
+	KW.moveDataToNode = async (target: string) => {
+		const [nodeName, vol] = [target.slice(0, target.lastIndexOf(":")), target.slice(target.lastIndexOf(":") + 1)];
+		const found = await probeNodes(cfg.nodes, KwNode.connect);
+		const at = found.find((f) => "offer" in f && f.offer.name === nodeName);
+		if (!at) throw new Error(`resource machine ${nodeName} does not answer`);
+		const d = data?.disk;
+		let parts: BlobPart[];
+		if (!d && vm instanceof WorkerKernel) {
+			if (!(await KW.sync!())) ui.hostLog("[host] data disk: the guest did not confirm a sync; moving what was flushed");
+			parts = (await vm.exportDisk(0)).parts;
+		} else if (d) {
+			if (!(await KW.sync!())) ui.hostLog("[host] data disk: the guest did not confirm a sync; moving what was flushed");
+			parts = (await d.exportParts()).parts;
+		} else throw new Error("no data disk of this browser is attached");
+		const image = new Uint8Array(await new Blob(parts).arrayBuffer());
+		const disk = await NodeVolumeDisk.open(at.url, vol, { holder: VOLUME_HOLDER, log: (m) => ui.hostLog(m) });
+		try {
+			await prepareDataVolume(disk, image, (m) => ui.hostLog(m));
+		} finally {
+			await disk.close();
+		}
+		ui.hostLog(`[host] data disk: moved to volume ${vol} of kwnode ${nodeName} (${fmtSize(image.length)}); this browser's copy is kept`);
+		ui.setOption("datanode", target);
+	};
 	/** Download the data disk as a .kwsparse.gz file (synced first). */
 	KW.exportData = async () => {
 		const d = data?.disk;
@@ -1843,12 +1874,15 @@ export function start(): void {
 			if (gib < cfg.dataSizeGiB) ui.hostLog(`[host] data disk: ${gib} GiB, not ${cfg.dataSizeGiB}: this browser's quota for the page (${fmtSize(est!.quota!)}) less its other data leaves room for ${cap} GiB`);
 			return gib * 1073741824;
 		};
+		// The data disk on a resource machine's block volume (?datanode=NODE:NAME; node/README.md,
+		// Volumes): claimed by the SDK before the boot, instead of this browser's data disk.
+		const dataVolume = cfg.dataNode && nodesFound ? await dataNodeVolume(cfg.dataNode, await nodesFound) : undefined;
 		if (cfg.worker) {
 			// The worker builds the data disk and the network from specs.
 			ui.check("worker", "Worker mode", "pass", cfg.workerParam ? (cfg.workerAsked ? "on (?worker=1)" : "on (default)") : `for ${cfg.cpus} CPUs (${cfg.resumeCpus ? "the suspended session's" : `?cpus=${cfg.smpParam}`})`,
 				"the kernel, the data disk, the network, the display, input and sound devices run in a Web Worker" + (smp ? ", which starts the other CPUs as workers of its own" : ""));
 			ui.hostLog(`[host] worker mode: the kernel runs in a Web Worker, with the data disk, the network, the display, input and sound${smp ? `; ${cfg.cpus} CPUs` : ""}`);
-			dataDisks = await dataSpec(await dataSize());
+			if (!dataVolume) dataDisks = await dataSpec(await dataSize());
 		}
 		if (await offerResumeCpus(session)) return; // reloading to resume on the session's CPU count, or kept
 		if (smp) loading = load(kernelUrl);
@@ -1893,7 +1927,7 @@ export function start(): void {
 				throw tag(e, "distro", "kernel");
 			}
 		}
-		if (!cfg.worker) dataDisks = await openData(module, await dataSize());
+		if (!cfg.worker && !dataVolume) dataDisks = await openData(module, await dataSize());
 
 		await termReady.catch((e: unknown) => { throw tag(e, "terminal", ""); }); // the console needs it (and its size)
 		const memoryStage = () => {
@@ -1958,6 +1992,9 @@ export function start(): void {
 			}
 		};
 		const common = {
+			// The resource machines' volumes (Settings: Resource machines), each at its path or /mnt/NODE/NAME.
+			volumes: cfg.volumes ? { enabled: (node: string, name: string) => !cfg.volOff.includes(`${node}:${name}`), cacheBytes: await volumeCacheBytes(), holder: VOLUME_HOLDER } : false as const,
+			...(dataVolume ? { dataVolume } : {}),
 			cmdline: cfg.cmdline, memoryMiB: cfg.memMiB, memoryFallbackMiB: cfg.memFallbackMiB, jit: cfg.jit,
 			consoleSize: { cols: term.cols, rows: term.rows },
 			onOutput: consoleWrite, log, onProgress,
@@ -1980,6 +2017,8 @@ export function start(): void {
 			...(cfg.nodes.length ? { nodes: cfg.nodes } : {}),
 			// The guest's kwapp: a native program on a resource machine's GPU, in a window (kwapps.ts).
 			onApp: openAppWindow,
+			// Resource machines' macOS apps and simulators, as windows of this desktop (macapps.ts).
+			onNodeDisplay,
 		};
 		// The network: Wisp (net.ts), as a spec in worker mode or with the Tailscale node (which runs on
 		// this thread in both modes; the SDK bridges its packets to the worker), else a NetStack here.
@@ -2125,6 +2164,7 @@ export function start(): void {
 		const stopWayland = attachWayland(vm, (l) => ui.hostLog(l));
 		KW.wayland = waylandApi;
 		KW.apps = appsApi;
+		KW.mac = macApi;
 		// The guest's open and xdg-open (open.ts): its URLs, in the preview or a
 		// new tab once the user confirms. Added once the kernel runs rather than
 		// as createKernel's commands: spawn() and exec() (the windows, the demos)
@@ -2277,4 +2317,24 @@ export function start(): void {
 			"Pick another distro under Options and Reboot, or boot with ?distro=none for the base shell." : undefined;
 		ui.fail(e.kind ?? "boot", e.message, (e.cause as Error | undefined)?.stack ?? e.stack, { title: titles[e.kind ?? ""] ?? "Boot failed", ...(hint ? { hint } : {}) });
 	});
+}
+
+/** What another tab or machine is told holds a block volume this page claimed. */
+const VOLUME_HOLDER = `a browser tab at ${typeof location === "undefined" ? "unkernel" : location.host}`;
+
+/** A block volume's local cache cap: a quarter of what the browser grants the page (none without an estimate). */
+async function volumeCacheBytes(): Promise<number> {
+	const est = await navigator.storage?.estimate?.().catch(() => undefined);
+	return est?.quota ? Math.floor(est.quota / 4) : 0;
+}
+
+/** ?datanode=NODE:NAME as createKernel's dataVolume, if that machine answered the probe. */
+async function dataNodeVolume(target: string, found: readonly NodeFound[]): Promise<{ url: string; name: string; holder: string; cacheBytes: number } | undefined> {
+	const i = target.lastIndexOf(":");
+	const at = found.find((f) => "offer" in f && f.offer.name === target.slice(0, i));
+	if (!at) {
+		KW.ui?.hostLog(`[host] data disk: resource machine ${target.slice(0, i)} did not answer: no data disk this boot`);
+		return undefined;
+	}
+	return { url: at.url, name: target.slice(i + 1), holder: VOLUME_HOLDER, cacheBytes: await volumeCacheBytes() };
 }

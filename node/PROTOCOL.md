@@ -49,7 +49,9 @@ native kwemu executor, bit 3 the Wasmtime executor, bit 4 nvidia-smi, bit 5
 encoded Vulkan frames, bit 6 packed swap I/O (BLK_READZ, BLK_WRITEZ), bit 7
 SERVICE streams (the names are not in the offer: a client opens one and
 sees), bit 8 EXEC streams, bit 9 EXEC programs see the GPU (README.md,
-Native GPU apps). ERROR codes: 1 version,
+Native GPU apps), bit 10 volumes (Volumes, below), bit 11 the
+Hypervisor.framework executor (the CPU itself; README.md, Executors), bit
+12 DISPLAY streams (macOS apps and simulators: DISPLAY.md). ERROR codes: 1 version,
 2 token, 3 busy (other leases hold what was asked, or too many leases), 4 more than the node has, 5 protocol,
 6 no lease (or no such core), 7 unavailable.
 
@@ -150,11 +152,67 @@ Pages never written read as zeros. A read, or a packed write, longer than
 a frame holds fails with -EINVAL; a range outside the store with -EIO. The store lives in the
 node's memory: it ends with the lease.
 
+## Volumes
+
+With OFFER bit 10 the node has volumes (README.md, Volumes): storage that
+guests mount. A **shared** volume is a directory of the node that its NFS
+server exports: a guest mounts `export` through the node's `nfs` service
+and sees the other guests' changes (and, on a WATCH stream, is told of
+them). A **block** volume is a disk image (ext4) that one guest at a time
+claims and reads and writes as a disk.
+
+| Type | Name | Direction | Body |
+| --- | --- | --- | --- |
+| 0x50 | VOLUMES | client | none |
+| 0x51 | VOLUME_LIST | node | `u16 n`, then per volume `str name, u8 mode` (0 shared, 1 block)`, u64 size, u64 used, str path, str export, str holder` |
+| 0x52 | CLAIM | client | `str name, u64 client, u64 key, str holder` |
+| 0x53 | CLAIMED | node | `u16 handle, u64 key, u64 size, u64 image, u64 generation` |
+| 0x54 | VREAD | client | `u32 id, u16 handle, u64 offset, u32 length, u8 flags` (bit 0: the node may deflate) |
+| 0x55 | VDATA | node | `u32 id, i32 status, packed` |
+| 0x56 | VWRITE | client | `u32 id, u16 handle, u64 offset, u32 length, packed` |
+| 0x57 | VDONE | node | `u32 id, i32 status` (0, or -errno) |
+| 0x58 | VFLUSH | client | `u32 id, u16 handle` (answered by VDONE once the image is on stable storage) |
+| 0x59 | VDISCARD | client | `u32 id, u16 handle, u64 offset, u64 length` (answered by VDONE) |
+| 0x5a | RELEASE | client | `u16 handle` (no answer) |
+
+- VOLUME_LIST: `size` is a block volume's (a shared one's is its file
+  system's), `used` what it holds on the node, `path` where the node's
+  configuration mounts it in a guest (empty: `/mnt/NODE/NAME`), `export`
+  a shared volume's NFS path (empty for block volumes), `holder` who
+  holds a block volume now (CLAIM's `holder`; empty when free).
+- CLAIM takes a block volume for this connection and any other of the
+  same client that presents the key. `client` is the claimant's stable id
+  (its local cache's), `key` 0 for a new claim or the key of one this
+  client holds (a reconnection). A claim lasts while a connection that
+  made or resumed it is open, and 60 s after the last closes; meanwhile
+  a CLAIM with another key is refused (ERROR 3, the message names the
+  holder). The node keeps claims across its own restarts (60 s from its
+  start). `image` identifies the image file (a new one, made again,
+  has another), `generation` grows whenever a client other than the last
+  one that claimed it claims it: a client's cache of the image is valid
+  while both are those it cached under.
+- VREAD, VWRITE, VFLUSH and VDISCARD may be sent many at once on any
+  connection that claimed the volume; the node answers each when it is
+  done, in any order, matched by `id`. Offsets and lengths are multiples
+  of 4096; a read or write is at most 4 MiB. `packed` is the swap store's
+  packed format (above): the non-zero pages' bitmap, a codec byte, those
+  pages stored or deflated. A read past the end, or an I/O error, answers
+  a negative errno.
+- RELEASE gives a claim up at once (its key no longer resumes it).
+
+A WATCH stream (OPEN kind 7, `str volume`, a shared volume) carries the
+node's changes to that volume's files, node to client, as DATA of
+records `u8 kind, u16 length, path`: `C` created, `D` deleted (`path` the
+directory and the name), `M` written, `A` attributes changed; `path` is
+relative to the volume, `/`-separated. Changes are gathered for 20 ms and
+each path is told once per batch, whoever made the change (the guest's
+own included: it ignores what it knew).
+
 ## GPU streams
 
 | Type | Name | Body |
 | --- | --- | --- |
-| 0x20 | OPEN | `u8 kind` (1 Vulkan, 2 vtest, 3 nvidia-smi, 4 frames, 5 EXEC, 6 SERVICE: then `str name`), on a new channel from 0x100 |
+| 0x20 | OPEN | `u8 kind` (1 Vulkan, 2 vtest, 3 nvidia-smi, 4 frames, 5 EXEC, 6 SERVICE: then `str name`, 7 WATCH: then `str volume`, 8 DISPLAY: macOS apps and simulators, DISPLAY.md), on a new channel from 0x100 |
 | 0x21 | OPENED | none |
 | 0x22 | DATA | bytes |
 | 0x23 | CLOSE | none: no more data in this direction (a half-close) |
@@ -215,11 +273,13 @@ anywhere across DATA frames:
 
 - `argv[0]` is looked up in the request's `PATH`. `env` is the program's
   whole environment (and `PWD`); the sandbox's tools, which run as root,
-  see none of it. `cwd` outside `/kw` (or with `..`) is `/kw`;
-  `tty`, `cols`, `rows` are optional (false, 80, 24).
+  see none of it. `cwd` outside `/kw` (or with `..`) is `/kw` (a macOS
+  node maps it onto its shared volumes' directories: README.md, macOS
+  nodes); `tty`, `cols`, `rows` are optional (false, 80, 24).
 - With `tty` the program has a pty as its controlling terminal (shown as
-  `/dev/console`): stdout carries its output, stderr nothing, stdin EOF is
-  the EOF character (^D), and ^C in stdin is SIGINT as on any terminal.
+  `/dev/console` on Linux): stdout carries its output, stderr nothing,
+  stdin EOF is the EOF character (^D), and ^C in stdin is SIGINT as on any
+  terminal.
 - A signal goes to the program's process group. A program killed by a
   signal reports `1, signo` (also when a shell inside reports it as
   exit status 128+N).

@@ -162,6 +162,9 @@ export function createUi(cfg: Config) {
 		tsserverkey: cfg.tsServerKey,
 		tshost: cfg.tsHost,
 		node: cfg.node,
+		volumes: cfg.volumes ? "on" : "off",
+		voloff: cfg.volOff.join(","),
+		datanode: cfg.dataNode ?? "",
 		tsauthkey: "", // never shown: a saved one stays (tailscale.ts)
 		tsexit: savedExitNode(cfg.tsServer), // no setting either: kept per login server (tailscale.ts)
 	};
@@ -594,7 +597,7 @@ export function createUi(cfg: Config) {
 		},
 
 		copyDiagnostics,
-		dataExport, dataImport, dataReset, safeModeToggle,
+		dataExport, dataImport, dataReset, dataMove, safeModeToggle,
 	};
 
 	function fatal(e: KWError) {
@@ -700,6 +703,9 @@ export function createUi(cfg: Config) {
 		set("tsserverkey", o.tsserverkey.trim() || null);
 		set("tshost", o.tshost.trim() || null);
 		set("node", formatNodes(parseNodes(o.node)) || null);
+		set("volumes", o.volumes === "off" ? "0" : null);
+		set("voloff", o.voloff.split(",").map((v) => v.trim()).filter(Boolean).join(",") || null);
+		set("datanode", o.datanode.trim() || null);
 		return Object.fromEntries([...p].sort(([a], [b]) => a.localeCompare(b)));
 	}
 	/** The options differ from the settings this load booted with (the Reboot button says so). */
@@ -745,7 +751,7 @@ export function createUi(cfg: Config) {
 
 	// ---- data disk ------------------------------------------------------------
 	// The actions live in boot.ts (KW.exportData / importData / resetData).
-	function dataAction(name: "exportData" | "importData" | "resetData", run: () => Promise<unknown>) {
+	function dataAction(name: "exportData" | "importData" | "resetData" | "moveDataToNode", run: () => Promise<unknown>) {
 		if (!KW[name]) { ui.toast("The data disk is not ready yet"); return; }
 		if (dataBusy) { ui.toast("The data disk is busy; wait for it to finish"); return; }
 		dataBusy = name !== "exportData";
@@ -764,6 +770,15 @@ export function createUi(cfg: Config) {
 		if (!f) return ui.ask({ title: "import data disk", msg: "Replace /data with a .kwsparse.gz file? Its current content is lost, and the page reloads.", ok: "Choose file…", danger: true });
 		dataAction("importData", () => { ui.toast(`Importing ${f.name}…`); return KW.importData!(f); });
 		return true;
+	}
+	/** The data disk to a resource machine's block volume (Settings, Data disk), then a reboot onto it; this browser's copy is kept. */
+	async function dataMove(target: string) {
+		if (!await ui.ask({ title: "move data disk", msg: `Copy /data to volume ${target} and use it from the next boot? This browser keeps its copy. kwnode refuses a volume that holds other files.`, ok: "Move" })) return;
+		dataAction("moveDataToNode", async () => {
+			ui.toast(`Moving the data disk to ${target}…`);
+			await KW.moveDataToNode!(target);
+			reboot();
+		});
 	}
 	async function dataReset() {
 		if (!await ui.ask({ title: "reset data disk", msg: "Everything in /data is deleted, and the page reloads.", ok: "Reset", danger: true })) return;

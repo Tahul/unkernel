@@ -20,6 +20,9 @@
 //! the session points at it.
 
 const std = @import("std");
+/// The errno in a VDONE: Linux's (the wire's) on every platform.
+const linux = std.os.linux;
+const os = @import("os.zig");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const proto = @import("proto.zig");
@@ -30,6 +33,7 @@ const lease = @import("lease.zig");
 const stats = @import("stats.zig");
 const proc = @import("proc.zig");
 const relay = @import("relay.zig");
+const volume = @import("volume.zig");
 const Runner = @import("runner.zig").Runner;
 const log = @import("log.zig").log;
 
@@ -37,6 +41,8 @@ const log = @import("log.zig").log;
 pub const hello_timeout_ns = 10 * std.time.ns_per_s;
 /// Streams open at once on one connection (each is a thread).
 pub const max_streams = 1024;
+/// Volumes a node may have (handles 0 to this).
+pub const max_volumes = 64;
 
 /// What every session shares.
 pub const Node = struct {
@@ -46,6 +52,7 @@ pub const Node = struct {
     table: lease.Table,
     net: transport.NetSim = .{},
     started: std.Io.Timestamp,
+    volumes: *volume.Store,
 
     /// Shuts down the connections whose hello is late, once a second (its
     /// own thread, for the node's life).
@@ -60,6 +67,7 @@ pub const Node = struct {
 const Stream = union(enum) {
     relay: *relay.Relay,
     proc: *proc.Proc,
+    watch: *Watch,
 
     fn feed(s: Stream, bytes: []const u8) void {
         switch (s) {
@@ -71,6 +79,7 @@ const Stream = union(enum) {
         switch (s) {
             .relay => |r| r.closeWrite(),
             .proc => |p| p.hangup(),
+            .watch => |w| w.hangup(),
         }
     }
     fn hangup(s: Stream) void {
@@ -102,6 +111,8 @@ const Session = struct {
     streams_mutex: std.Io.Mutex = .init,
     /// Frames this thread builds.
     out: proto.Builder,
+    /// The keys of the block volumes this connection claimed, by handle (0: none).
+    claims: [max_volumes]u64 = @splat(0),
 
     fn send(s: *Session, frame: []const u8) !void {
         // Counted first: the client may ask for STATS as soon as it has the
@@ -178,8 +189,13 @@ fn teardown(s: *Session) void {
         std.Io.sleep(s.io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
     }
     s.streams.deinit(s.gpa);
-    for (s.m.cores) |c| if (c) |core| @atomicStore(u32, core.irq, 1, .monotonic);
+    for (s.m.cores) |c| if (c) |core| {
+        @atomicStore(u32, core.irq, 1, .monotonic);
+        core.kick();
+    };
     while (s.inflight.load(.acquire) != 0) std.Io.sleep(s.io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    // Its claims lapse after the grace, unless another connection holds them.
+    for (s.claims, 0..) |key, h| if (key != 0) s.node.volumes.drop(&s.node.volumes.vols[h], key);
     for (s.runners) |r| if (r) |x| x.quit();
     for (&s.m.cores) |*c| if (c.*) |core| {
         @atomicStore(?*exec.Core, c, null, .release);
@@ -229,10 +245,24 @@ fn run(s: *Session) !void {
                 try l.blk(s.io, s.gpa, fh.t, body, &s.out);
                 try s.send(s.out.list.items);
             } else try s.sendErr(.no_lease, 0, "lease first"),
+            .volumes => try sendVolumes(s),
+            .claim => try onClaim(s, body),
+            .vread, .vwrite, .vflush, .vdiscard => try onVolumeIo(s, fh.t, body),
+            .release => {
+                var c: proto.Cursor = .{ .buf = body };
+                const vh = try c.int(u16);
+                if (vh < max_volumes and vh < s.node.volumes.vols.len and s.claims[vh] != 0) {
+                    s.node.volumes.release(&s.node.volumes.vols[vh], s.claims[vh]);
+                    s.claims[vh] = 0;
+                }
+            },
             .run => try onRun(s, fh.chan, body),
             .sync => try onSync(s, fh.chan),
             .interrupt => if (fh.chan < lease.max_cores) {
-                if (s.m.cores[fh.chan]) |core| @atomicStore(u32, core.irq, 1, .monotonic);
+                if (s.m.cores[fh.chan]) |core| {
+                    @atomicStore(u32, core.irq, 1, .monotonic);
+                    core.kick();
+                }
             },
             .open => if (s.m.lease != null) try openStream(s, fh.chan, body) else try s.sendErr(.no_lease, fh.chan, "lease first"),
             .data => {
@@ -258,14 +288,20 @@ fn sendOffer(s: *Session) !void {
     try s.out.reset(.offer, 0);
     try s.out.int(u16, proto.version);
     try s.out.int(u16, free.cores);
-    var flags: u32 = (if (cfg.executor == .wasmtime) proto.offer_exec_wasmtime else proto.offer_exec_native) | proto.offer_blk_zip;
+    var flags: u32 = switch (cfg.executor) {
+        .wasmtime => proto.offer_exec_wasmtime,
+        .hvf => proto.offer_exec_hvf,
+        .native => proto.offer_exec_native,
+    } | proto.offer_blk_zip;
     if (cfg.gpu) flags |= proto.offer_gpu_vk;
     if (cfg.gpu and cfg.gpu_gl.len != 0) flags |= proto.offer_gpu_gl;
     if (cfg.gpu and cfg.gpu_smi.len != 0) flags |= proto.offer_gpu_smi;
     if (cfg.gpu and cfg.gpu_frames.len != 0) flags |= proto.offer_gpu_frames;
+    if (cfg.display.len != 0) flags |= proto.offer_display;
     if (cfg.services.len != 0) flags |= proto.offer_services;
     if (cfg.exec) flags |= proto.offer_exec;
     if (cfg.exec and cfg.gpu) flags |= proto.offer_exec_gpu;
+    if (cfg.volumes.len != 0) flags |= proto.offer_volumes;
     try s.out.int(u32, flags);
     try s.out.int(u64, free.ram);
     try s.out.str(cfg.name);
@@ -327,7 +363,7 @@ fn onRun(s: *Session, chan: u16, body: []const u8) !void {
     // The core's first RUN: it is this connection's from now on.
     if (!s.node.table.claim(&s.m, chan)) return s.sendErr(.no_lease, chan, "another connection runs this core");
     const core = s.m.cores[chan] orelse blk: {
-        const c = exec.Core.init(s.gpa, s.leased_ram / s.leased_cores, s.node.cfg.executor) catch
+        const c = exec.Core.init(s.gpa, s.io, s.leased_ram / s.leased_cores, s.node.cfg.executor) catch
             return s.sendErr(.unavailable, chan, "cannot allocate the core");
         @atomicStore(?*exec.Core, &s.m.cores[chan], c, .release);
         break :blk c;
@@ -391,8 +427,21 @@ fn openStream(s: *Session, chan: u16, body: []const u8) !void {
         .gl => if (cfg.gpu) cfg.gpu_gl else "",
         .smi => if (cfg.gpu) cfg.gpu_smi else "",
         .frames => if (cfg.gpu) cfg.gpu_frames else "",
+        .display => if (cfg.display.len != 0) cfg.display else return s.sendErr(.unavailable, chan, "this node shows no apps (no display: node/DISPLAY.md)"),
         .service => config.findService(cfg.services, c.str() catch "", &service_buf) orelse
             return s.sendErr(.unavailable, chan, "this node offers no such service"),
+        .watch => {
+            const v = s.node.volumes.find(c.str() catch "") orelse return s.sendErr(.unavailable, chan, "this node has no such volume");
+            const wt = v.watcher orelse return s.sendErr(.unavailable, chan, "this volume tells no changes (a block volume, or no inotify)");
+            const w = try Watch.create(s.gpa, s.io, wt, s.sink(), chan);
+            addStream(s, chan, .{ .watch = w }) catch |e| {
+                w.destroy();
+                return e;
+            };
+            const opened = [4]u8{ @intFromEnum(proto.Type.opened), 0, @truncate(chan), @truncate(chan >> 8) };
+            try s.send(&opened);
+            return startStream(s, chan, .{ .watch = w });
+        },
         else => "",
     };
     if (!std.mem.startsWith(u8, target, "unix:") and config.splitHostPort(target) == null)
@@ -438,6 +487,129 @@ fn streamMain(s: *Session, chan: u16, x: Stream) void {
     switch (x) {
         inline else => |y| y.destroy(),
     }
+}
+
+/// A WATCH stream (OPEN kind 7): its thread is subscribed to the volume's
+/// Watcher until the stream closes.
+const Watch = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    watcher: *volume.Watcher,
+    sub: volume.Sub,
+    /// The hangup.
+    wake: os.Wake,
+
+    fn create(gpa: std.mem.Allocator, io: std.Io, watcher: *volume.Watcher, sink: exec.Sink, chan: u16) !*Watch {
+        const wake = try os.Wake.init(true);
+        const w = gpa.create(Watch) catch |e| {
+            wake.deinit();
+            return e;
+        };
+        w.* = .{ .gpa = gpa, .io = io, .watcher = watcher, .sub = .{ .sink = sink, .chan = chan }, .wake = wake };
+        return w;
+    }
+    fn destroy(w: *Watch) void {
+        w.wake.deinit();
+        w.gpa.destroy(w);
+    }
+    fn feed(_: *Watch, _: []const u8) void {}
+    fn hangup(w: *Watch) void {
+        w.wake.poke();
+    }
+    fn run(w: *Watch) void {
+        w.watcher.subscribe(&w.sub);
+        w.wake.wait();
+        w.watcher.unsubscribe(&w.sub);
+        const f = [4]u8{ @intFromEnum(proto.Type.close), 0, @truncate(w.sub.chan), @truncate(w.sub.chan >> 8) };
+        w.sub.sink.send(w.sub.sink.ctx, &f) catch {};
+    }
+};
+
+/// VOLUME_LIST.
+fn sendVolumes(s: *Session) !void {
+    const st = s.node.volumes;
+    try s.out.reset(.volume_list, 0);
+    try s.out.int(u16, @intCast(st.vols.len));
+    for (st.vols) |*v| {
+        const u = st.usage(v);
+        var held: [64]u8 = undefined;
+        try s.out.str(v.cfg.name);
+        try s.out.int(u8, @intFromBool(v.cfg.block));
+        try s.out.int(u64, u.size);
+        try s.out.int(u64, u.used);
+        try s.out.str(v.cfg.path);
+        try s.out.str(if (v.cfg.block) "" else v.cfg.dir);
+        try s.out.str(if (v.cfg.block) st.holderNow(v, &held) else "");
+    }
+    try s.send(s.out.list.items);
+}
+
+/// CLAIM -> CLAIMED, or ERROR 3 naming the holder.
+fn onClaim(s: *Session, body: []const u8) !void {
+    var c: proto.Cursor = .{ .buf = body };
+    const name = try c.str();
+    const client = try c.int(u64);
+    const key = try c.int(u64);
+    const holder = c.str() catch "";
+    const st = s.node.volumes;
+    const v = st.find(name) orelse return s.sendErr(.unavailable, 0, "this node has no such volume");
+    if (!v.cfg.block) return s.sendErr(.protocol, 0, "a shared volume is mounted, not claimed");
+    if (s.claims[v.index] != 0) return s.sendErr(.protocol, 0, "this connection holds this volume already");
+    var held: [64]u8 = undefined;
+    const got = st.claim(v, client, key, holder, &held) catch {
+        var msg: [160]u8 = undefined;
+        return s.sendErr(.busy, 0, std.fmt.bufPrint(&msg, "volume {s} is in use by {s}", .{ name, std.mem.sliceTo(&held, 0) }) catch "the volume is in use");
+    };
+    s.claims[v.index] = got.key;
+    log("volume {s}: claimed by {s}", .{ name, holder });
+    try s.out.reset(.claimed, 0);
+    try s.out.int(u16, v.index);
+    try s.out.int(u64, got.key);
+    try s.out.int(u64, got.size);
+    try s.out.int(u64, got.image);
+    try s.out.int(u64, got.generation);
+    try s.send(s.out.list.items);
+}
+
+/// VREAD, VWRITE, VFLUSH, VDISCARD: to the I/O pool, answered from there.
+fn onVolumeIo(s: *Session, t: proto.Type, body: []const u8) !void {
+    var c: proto.Cursor = .{ .buf = body };
+    const id = try c.int(u32);
+    const h = try c.int(u16);
+    const st = s.node.volumes;
+    const v = st.at(h);
+    if (v == null or h >= max_volumes or s.claims[h] == 0 or !st.holds(v.?, s.claims[h])) {
+        try s.out.reset(if (t == .vread) .vdata else .vdone, 0);
+        try s.out.int(u32, id);
+        try s.out.int(i32, -@as(i32, @intFromEnum(linux.E.BADF)));
+        return s.send(s.out.list.items);
+    }
+    var j: volume.Job = .{ .op = undefined, .id = id, .vol = v.?, .off = 0, .len = 0, .deflate = false, .sink = s.sink(), .inflight = &s.inflight };
+    switch (t) {
+        .vread => {
+            j.op = .read;
+            j.off = try c.int(u64);
+            j.len = try c.int(u32);
+            j.deflate = (try c.int(u8)) & 1 != 0;
+        },
+        .vwrite => {
+            j.op = .write;
+            j.off = try c.int(u64);
+            j.len = try c.int(u32);
+            j.body = try s.gpa.dupe(u8, c.buf[c.pos..]);
+        },
+        .vflush => j.op = .flush,
+        .vdiscard => {
+            j.op = .discard;
+            j.off = try c.int(u64);
+            j.len = try c.int(u64);
+        },
+        else => unreachable,
+    }
+    st.pool.submit(j) catch |e| {
+        if (j.body.len != 0) s.gpa.free(j.body);
+        return e;
+    };
 }
 
 fn tokenOk(want: []const u8, got: []const u8) bool {

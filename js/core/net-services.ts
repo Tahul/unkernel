@@ -167,10 +167,13 @@ export class NetServiceOwner {
 
 	/** The kernel exited: every connection ends. */
 	close(): void {
-		for (const c of this.#conns.values()) c.destroy();
-		this.#conns.clear();
+		// Emptied first: a connection's close posts nothing to the exited kernel.
 		this.#live.clear();
 		this.#high.clear();
+		const conns = [...this.#conns.values()];
+		this.#conns.clear();
+		for (const c of conns) c.destroy();
 		this.#services.clear();
+		this.#networks = [];
 	}
 }

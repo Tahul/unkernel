@@ -17,9 +17,11 @@ const config = @import("config.zig");
 const exec = @import("exec.zig");
 const lease = @import("lease.zig");
 const machine = @import("machine.zig");
-const sandbox = @import("sandbox.zig");
+const os = @import("os.zig");
+const sandbox = if (os.is_darwin) @import("sandbox_darwin.zig") else @import("sandbox.zig");
 const zygote = @import("zygote.zig");
 const docker = @import("docker.zig");
+const volume = @import("volume.zig");
 const session = @import("session.zig");
 const transport = @import("transport.zig");
 const log = @import("log.zig").log;
@@ -31,7 +33,9 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     // In the EXEC sandbox, started by kwnode itself (sandbox.zig).
-    if (args.len >= 2 and std.mem.eql(u8, args[1], zygote.flag)) return zygote.main(args[2..]);
+    if (os.is_linux and args.len >= 2 and std.mem.eql(u8, args[1], zygote.flag)) return zygote.main(args[2..]);
+    // A program with a pty on macOS, started by kwnode itself (sandbox_darwin.zig).
+    if (os.is_darwin and args.len >= 2 and std.mem.eql(u8, args[1], sandbox.ctty_flag)) sandbox.cttyExec(args[2..]);
     var path: []const u8 = "kwnode.toml";
     var check_only = false;
     var i: usize = 1;
@@ -82,26 +86,55 @@ pub fn main(init: std.process.Init) !u8 {
         log("listen = \"{s}\": expected HOST:PORT", .{cfg.listen});
         return 2;
     };
+    if (cfg.executor == .hvf and !exec.hvf_available) {
+        log("executor = \"hvf\" needs macOS on Apple Silicon", .{});
+        return 2;
+    }
     if (cfg.executor == .wasmtime and !exec.wasmtime_available) {
         log("executor = \"wasmtime\", but this kwnode was built without -Dwasmtime", .{});
         return 2;
     }
-    const executor = if (cfg.executor == .wasmtime) "kwemu JIT on Wasmtime" else "native kwemu";
+    const executor = switch (cfg.executor) {
+        .wasmtime => "kwemu JIT on Wasmtime",
+        .hvf => "Hypervisor.framework",
+        .native => "native kwemu",
+    };
     log("{s}: {d} cores, {d} MiB, gpu {s}, executor {s} ({s}), exec {s}, {d} services", .{
         cfg.name, cfg.cores, cfg.ram >> 20, if (cfg.gpu) "on" else "off", executor, @tagName(builtin.cpu.arch), if (cfg.exec) "on" else "off", cfg.services.len,
     });
     if (check_only) return 0;
-    if (cfg.exec) sandbox.setup(io, arena, cfg.gpu) catch |e| {
-        log("exec = true needs root, {s}, the user {s} and the directory {s}: {s}", .{ sandbox.bwrap, sandbox.user, sandbox.tree, @errorName(e) });
-        return 2;
-    };
-    exec.setup(cfg.executor, cfg.ram, init.environ_map) catch |e| {
-        log("executor: {s}", .{@errorName(e)});
+    if (cfg.exec) {
+        if (os.is_darwin) sandbox.setup(io, arena, cfg) catch |e| {
+            log("exec = true needs a user other than root and {s}: {s}", .{ sandbox.sandbox_exec, @errorName(e) });
+            return 2;
+        } else sandbox.setup(io, arena, cfg.gpu) catch |e| {
+            log("exec = true needs root, {s}, the user {s} and the directory {s}: {s}", .{ sandbox.bwrap, sandbox.user, sandbox.tree, @errorName(e) });
+            return 2;
+        };
+    }
+    exec.setup(io, cfg.executor, cfg.ram, init.environ_map) catch |e| {
+        if (cfg.executor == .hvf)
+            log("executor = \"hvf\": {s} (kwnode needs the com.apple.security.hypervisor entitlement: node/README.md, macOS nodes; executor = \"native\" runs kwemu)", .{@errorName(e)})
+        else
+            log("executor: {s}", .{@errorName(e)});
         return 2;
     };
 
+    if (cfg.volumes.len > session.max_volumes) {
+        log("at most {d} volumes", .{session.max_volumes});
+        return 2;
+    }
+    const volumes = volume.setup(io, gpa, arena, cfg, sandbox.kwuserIds(io, arena)) catch |e| {
+        if (os.is_darwin)
+            log("volumes: {s}", .{@errorName(e)})
+        else
+            log("volumes: {s} (block volumes need mkfs.ext4; shared ones the NFS server, nfs-kernel-server, and the user {s})", .{ @errorName(e), sandbox.user });
+        return 2;
+    };
+    for (volumes.vols) |*v| log("volume {s}: {s} {s}{s}{s}", .{ v.cfg.name, if (v.cfg.block) "block" else "shared", v.cfg.dir, if (v.cfg.path.len != 0) ", mounted at " else "", v.cfg.path });
+
     const node = try arena.create(session.Node);
-    node.* = .{ .io = io, .gpa = gpa, .cfg = cfg, .table = .{ .io = io, .cores = cfg.cores, .ram = cfg.ram }, .started = started };
+    node.* = .{ .io = io, .gpa = gpa, .cfg = cfg, .table = .{ .io = io, .cores = cfg.cores, .ram = cfg.ram }, .started = started, .volumes = volumes };
     // Attached containers of guests of an earlier run: no lease of theirs is live.
     docker.reap(cfg.services, null);
     if (init.environ_map.get("KWNODE_NET")) |s| {
@@ -137,6 +170,7 @@ test {
     _ = lease;
     _ = machine;
     _ = sandbox;
+    _ = @import("sandbox.zig");
     _ = session;
     _ = transport;
     _ = @import("proto.zig");
@@ -145,6 +179,13 @@ test {
     _ = @import("relay.zig");
     _ = zygote;
     _ = docker;
+    _ = volume;
+    _ = @import("pack.zig");
     _ = @import("runner.zig");
     _ = @import("stats.zig");
+    _ = os;
+    if (os.is_darwin) {
+        _ = @import("os_darwin.zig");
+        _ = @import("fsevents.zig");
+    }
 }

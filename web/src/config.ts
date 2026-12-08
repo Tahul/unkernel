@@ -324,7 +324,7 @@ export const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init";
 /** localStorage: the saved settings (the header above), a JSON object of strings. */
 export const SETTINGS_KEY = "kw.settings";
 /** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
-export const SETTING_NAMES: readonly string[] = ["mem", "swap", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost", "node"];
+export const SETTING_NAMES: readonly string[] = ["mem", "swap", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost", "node", "volumes", "voloff", "datanode"];
 /** Settings a URL parameter never sets or carries (the header: node=). */
 export const SAVED_ONLY: readonly string[] = ["node"];
 
@@ -465,6 +465,12 @@ export interface Config {
 	node: string;
 	/** The kwnodes this load leases (createKernel({ nodes })): node='s where nodeBlocker() allows, 0 cores each on one CPU. */
 	nodes: NodeUse[];
+	/** Mount the resource machines' volumes (?volumes=0: none; node/README.md, Volumes). */
+	volumes: boolean;
+	/** Volumes not mounted (?voloff=NODE:NAME,...). */
+	volOff: string[];
+	/** The block volume that is the data disk (?datanode=NODE:NAME), or null: this browser's. */
+	dataNode: string | null;
 	/** The resource machine (its name) whose GPU renders guest Vulkan, or null: this browser (vk), if it does. Set before the boot (nodes.ts routeNodes()). */
 	vkNode: string | null;
 	/** The resource machine whose GPU renders guest GL (the vtest link, kw.gl=1, no virtio-gpu device), or null. Set as vkNode. */
@@ -884,6 +890,9 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		node,
 		nodes,
 		nodeWhy: nodeWhys.length ? nodeWhys.join("; ") : null,
+		volumes: params.get("volumes") !== "0",
+		volOff: (params.get("voloff") ?? "").split(",").map((v) => v.trim()).filter((v) => /^[^:\s]+:[A-Za-z0-9._-]+$/.test(v)),
+		dataNode: /^[^:\s]+:[A-Za-z0-9._-]+$/.test(params.get("datanode") ?? "") && nodes.length ? params.get("datanode") : null,
 		// The boot routes the GPU once the machines' offers are known (boot.ts routeNodeGpu(), nodes.ts).
 		vkNode: null,
 		glNode: null,

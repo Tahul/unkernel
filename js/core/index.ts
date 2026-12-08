@@ -94,6 +94,12 @@ export { FakeUsbBackend } from "./usb-fake.ts";
 export type { FakeUsbCall, FakeUsbOptions } from "./usb-fake.ts";
 export { wallNow } from "./kwnode/app.ts";
 export type { AppConfig, AppFrame, AppOpener, AppSession } from "./kwnode/app.ts";
+export { DISPLAY_VERSION, MOD, PHASE, WINDOW_OP, decodeInput, decodeRecord, encodeInput, encodeRecord, openDisplay } from "./kwnode/display.ts";
+export { MODIFIER_CODES, hidUsage } from "./kwnode/hid.ts";
+export type {
+	DisplayApp, DisplayAudio, DisplayClipboard, DisplayCursor, DisplayInput, DisplayLaunched, DisplayOptions, DisplayRecord, DisplayRect, DisplaySession,
+	DisplaySim, DisplaySimWindow, DisplayTile, DisplayVideoConfig, DisplayVideoFrame, DisplayWelcome, DisplayWindow, DisplayWindowKind, NodeDisplay, NodeDisplayOpener, WindowOp,
+} from "./kwnode/display.ts";
 export { WorkerKernel } from "./worker-host.ts";
 export type { WorkerKernelOptions } from "./worker-host.ts";
 export { sharedMemoryAvailable } from "./worker-shared.ts";

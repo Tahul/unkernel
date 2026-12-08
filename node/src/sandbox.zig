@@ -86,6 +86,12 @@ fn gpuDevices(io: std.Io, arena: std.mem.Allocator) !void {
     try gpu_args.appendSlice(arena, &.{ "--dev-bind-try", "/dev/dri", "/dev/dri" });
 }
 
+/// kwuser's uid and gid; null if there is no such user.
+pub fn kwuserIds(io: std.Io, arena: std.mem.Allocator) ?[2]u32 {
+    const passwd = std.Io.Dir.cwd().readFileAlloc(io, "/etc/passwd", arena, .limited(1 << 22)) catch return null;
+    return passwdIds(passwd, user);
+}
+
 /// `name`'s uid and gid in /etc/passwd's text; null if absent or root's.
 fn passwdIds(passwd: []const u8, name: []const u8) ?[2]u32 {
     var lines = std.mem.splitScalar(u8, passwd, '\n');
@@ -135,8 +141,10 @@ fn zygoteCommand(a: std.mem.Allocator, exe: []const u8) !Command {
     try args.appendSlice(a, &.{ "--proc", "/proc", "--dev", "/dev", "--perms", "1777", "--tmpfs", "/tmp", "--bind", tree, tree, "--chdir", tree });
     try args.appendSlice(a, gpu_args.items);
     try args.appendSlice(a, &.{ "--ro-bind", exe, zygote.exe_in_sandbox });
-    // A PID and mount namespace per program (SYS_ADMIN), the drop to kwuser
+    // Only what the zygote needs (bwrap run as root would keep them all): a
+    // PID and mount namespace per program (SYS_ADMIN), the drop to kwuser
     // (SETUID, SETGID, SETPCAP for the bounding set), signals to it (KILL).
+    try args.appendSlice(a, &.{ "--cap-drop", "ALL" });
     for ([_][]const u8{ "CAP_SYS_ADMIN", "CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP", "CAP_KILL" }) |c| try args.appendSlice(a, &.{ "--cap-add", c });
     try args.appendSlice(a, &.{ "--", zygote.exe_in_sandbox, zygote.flag });
     for ([_]u64{ uid, gid, program_nofile.cur, program_nofile.max }) |v| try args.append(a, try std.fmt.allocPrint(a, "{d}", .{v}));
@@ -153,6 +161,8 @@ const Zygote = struct {
     mutex: std.Io.Mutex = .init,
     sock: linux.fd_t = -1,
     pid: linux.pid_t = 0,
+    /// Answers of requests that timed out, still to come (each dropped, its program killed).
+    stale: u32 = 0,
 
     /// Starts bwrap and the zygote in it; the zygote's end of the socket is its fd 3.
     fn start(z: *Zygote) !void {
@@ -192,6 +202,7 @@ const Zygote = struct {
             _ = linux.waitpid(z.pid, &s, 0);
             z.pid = 0;
         }
+        z.stale = 0;
         try z.start();
     }
 
@@ -204,6 +215,8 @@ const Zygote = struct {
         while (true) : (tries += 1) {
             if (z.exchange(msg, fds)) |r| return r else |e| switch (e) {
                 error.Refused => return error.SpawnFailed,
+                // Late, not gone: its answer is dropped when it comes (the zygote's other programs go on).
+                error.Timeout => return error.SpawnFailed,
                 else => if (tries == 0) z.restart() catch return error.NoSandbox else return error.NoSandbox,
             }
         }
@@ -211,6 +224,26 @@ const Zygote = struct {
 
     fn exchange(z: *Zygote, msg: []const u8, fds: []const linux.fd_t) ![2]linux.fd_t {
         try zygote.sendFds(z.sock, msg, fds);
+        while (true) {
+            // A zygote that does not answer (its sandbox stuck on /kw, say) is not waited for forever.
+            var pfd = [1]linux.pollfd{.{ .fd = z.sock, .events = linux.POLL.IN, .revents = 0 }};
+            const rc = linux.poll(&pfd, 1, answer_ms);
+            if (linux.errno(rc) == .INTR) continue;
+            if (rc == 0) {
+                z.stale += 1;
+                return error.Timeout;
+            }
+            if (z.stale == 0) break;
+            // An answer to a request that timed out: its program is not anyone's.
+            var e4: [4]u8 = undefined;
+            var got: [4]linux.fd_t = undefined;
+            var n: usize = 0;
+            const len = try zygote.recvFds(z.sock, &e4, &got, &n);
+            if (len == 0) return error.Gone;
+            z.stale -= 1;
+            if (n >= 1) _ = linux.pidfd_send_signal(got[0], .KILL, null, 0);
+            for (got[0..n]) |f| _ = linux.close(f);
+        }
         var err: [4]u8 = undefined;
         var got: [4]linux.fd_t = undefined;
         var n: usize = 0;
@@ -228,6 +261,8 @@ const Zygote = struct {
 };
 
 var zy: Zygote = .{};
+/// How long a program's start may take (the zygote's answer).
+const answer_ms = 30_000;
 
 /// A started program: its process group and its stdio's descriptors here.
 pub const Child = struct {

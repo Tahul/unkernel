@@ -54,7 +54,8 @@ export function parseKwrun(argv: readonly string[]): { on?: string; noStdin: boo
 export async function execCwd(c: HostCommandContext, node: KwNode, homes: Map<KwNode, Set<string>>): Promise<{ env: Record<string, string>; cwd: string }> {
 	const { env, cwd, mkcwd } = execPlace(c);
 	if (mkcwd && !homes.get(node)?.has(cwd)) {
-		await execOnNode(node, ["mkdir", "-p", cwd], "/kw");
+		// Relative to /kw: a macOS node maps the cwd to the volume's directory, not the arguments.
+		await execOnNode(node, ["mkdir", "-p", cwd.slice("/kw/".length)], "/kw");
 		homes.set(node, (homes.get(node) ?? new Set()).add(cwd));
 	}
 	return { env, cwd };

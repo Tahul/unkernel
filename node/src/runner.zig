@@ -73,7 +73,10 @@ pub const Runner = struct {
                 r.io.futexWaitUncancelable(u32, &r.state.raw, 0);
                 st = r.state.load(.acquire);
             }
-            if (st == 2) return;
+            if (st == 2) {
+                r.core.threadExit();
+                return;
+            }
             r.runOne(&out);
         }
     }

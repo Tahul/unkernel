@@ -142,3 +142,25 @@ export function routeNodes(nodes: readonly NodeUse[], found: readonly NodeFound[
 	}
 	return out;
 }
+
+/** A resource machine's volume as Settings lists it (probeVolumes()). */
+export interface NodeVolumeRow { node: string; url: string; name: string; mode: "shared" | "block"; size: number; path: string; holder: string }
+
+/** The volumes of the machines that answer (each on a connection of its own, closed at once); a machine that does not is left out. */
+export async function probeVolumes(nodes: readonly { url: string }[], connect: (url: string, opts: { client: string; timeout: number }) => Promise<{
+	offer: { name: string; volumes: boolean }; volumes(): Promise<{ name: string; mode: "shared" | "block"; size: number; path: string; holder: string }[]>; close(): void;
+}>, timeout = PROBE_MS): Promise<NodeVolumeRow[]> {
+	const lists = await Promise.all(nodes.map(async ({ url }) => {
+		try {
+			const n = await connect(url, { client: "unkernel page (volumes)", timeout });
+			try {
+				return n.offer.volumes ? (await n.volumes()).map((v) => ({ node: n.offer.name, url, name: v.name, mode: v.mode, size: v.size, path: v.path, holder: v.holder })) : [];
+			} finally {
+				n.close();
+			}
+		} catch {
+			return [];
+		}
+	}));
+	return lists.flat();
+}

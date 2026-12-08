@@ -11,6 +11,7 @@
 // Ethernet frames) and new fields in WorkerBootSpec, without touching the
 // existing ones.
 
+import type { VolumeAttachSpec } from "./kwnode/volume.ts";
 import type { DiskSpec, DiskState, NetSpec, SkippedDisk } from "./devices.ts";
 import type { NetTunnelConfig } from "./net-tunnel.ts";
 import type { NetServiceDown, NetServiceUp } from "./net-services.ts";
@@ -60,6 +61,8 @@ export interface WorkerBootSpec {
 	cpus?: number;
 	/** Remote CPUs and swap the owner leased from a kwnode (kwnode/cores.ts); the worker's CPU threads and swap disk join it. */
 	remoteLeases?: RemoteLease[];
+	/** CreateKernelOptions.dataVolume: claimed and opened by the worker. */
+	dataVolume?: VolumeAttachSpec & { from?: Uint8Array };
 	consoleSize?: { cols: number; rows: number };
 	/** Disk and network specs (devices.ts), built by the worker's registry. */
 	disks?: DiskSpec[];
@@ -184,6 +187,8 @@ export type ToWorker =
 	 * (CowDisk.exportParts(), OpfsDisk.exportParts(): Blobs).
 	 */
 	| { t: "disk"; id: number; index: number; op: "detach" | "export" }
+	/** attachVolume() / detachVolume() (kwnode/volume.ts): answered by "disk-result" (the attached disk's index). */
+	| { t: "volume"; id: number; op: "attach"; spec: VolumeAttachSpec } | { t: "volume"; id: number; op: "detach"; index: number }
 	/** Evdev calls, in order (EVDEV_OP triples). */
 	| { t: "evdev"; ops: number[] }
 	/** The display size wanted now (kwfb asks at the next first open); `hotplug`: virtio-gpu offers it (updateDisplaySize()). */
@@ -256,7 +261,7 @@ export type FromWorker =
 	| { t: "synced"; id: number; ok: boolean }
 	/** A disk failed to save a flush (CowDisk onError). */
 	| { t: "disk-error"; index: number; error: { name: string; message: string; stack?: string } }
-	| { t: "disk-result"; id: number; ok: true; value?: unknown } | { t: "disk-result"; id: number; ok: false; error: string }
+	| { t: "disk-result"; id: number; ok: true; value?: unknown } | { t: "disk-result"; id: number; ok: false; error: string; code?: number }
 	/** A program opened the display or changed its mode, or the last one closed it (null). */
 	| { t: "display"; mode: DisplayMode | null }
 	/** The evdev open mask changed (InputHost.mask). */

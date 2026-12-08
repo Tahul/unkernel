@@ -245,9 +245,15 @@ export function gather(views: Uint8Array[]): Uint8Array {
 	return out;
 }
 
+/** A detached disk's place (size 0: the kernel sees no disk, and its requests fail). */
+export const DETACHED: BlockDevice = { size: 0, read: () => {}, write: () => {} };
+
 export class BlockHost {
 	k: Kernel;
+	/** By index (wda is 0); DETACHED where a disk was detached. */
 	disks: BlockDevice[];
+	/** Bumped at each attach and detach (wasm_driver_block_changes: the kernel rescans). */
+	changes = 0;
 	/** Completed async requests (BigInt pointers). */
 	done: bigint[];
 	inflight: number;
@@ -306,7 +312,38 @@ export class BlockHost {
 			},
 			wasm_driver_block_submit: (req: bigint) => h.submit(req),
 			wasm_driver_block_reap: () => (h.done.length ? h.done.shift()! : 0n),
+			wasm_driver_block_changes: () => h.changes,
 		};
+	}
+
+	/**
+	 * Adds `disk` while the kernel runs (hotplug): its index (wd + 'a' +
+	 * index), the next one after those of earlier boots' disks; -1 if
+	 * all MAX_DEVS are taken. The kernel adds it at its next block interrupt.
+	 * An index once detached is not taken again in this boot (the kernel may
+	 * not have removed its disk yet).
+	 */
+	attach(disk: BlockDevice): number {
+		const i = this.disks.length;
+		if (i >= MAX_DEVS) return -1;
+		this.disks.push(disk);
+		this.changes++;
+		this.raise();
+		return i;
+	}
+
+	/** Removes disk `index`: new requests to it fail (those in flight still complete), and the kernel deletes it. */
+	detach(index: number): void {
+		if (!this.disks[index] || this.disks[index] === DETACHED) return;
+		this.disks[index] = DETACHED;
+		this.changes++;
+		this.raise();
+	}
+
+	/** A disk changed size: the kernel rescans every disk's size at its next block interrupt. */
+	resized(): void {
+		this.changes++;
+		this.raise();
 	}
 
 	submit(reqPtr: bigint): number {

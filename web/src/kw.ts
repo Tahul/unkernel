@@ -95,6 +95,8 @@ export interface KWGlobal {
 	/** Run by Reboot before the page reloads (a sync, at most 3 s). */
 	beforeReboot?: () => Promise<unknown>;
 	exportData?: () => Promise<{ name: string; blocks: number; bytes: number }>;
+	/** Moves the data disk to a resource machine's block volume NODE:NAME, then reboots onto it (boot.ts). */
+	moveDataToNode?: (target: string) => Promise<void>;
 	importData?: (file: Blob | Uint8Array) => Promise<{ size: number; blocks: number }>;
 	resetData?: () => Promise<void>;
 	/**
@@ -118,6 +120,7 @@ export interface KWGlobal {
 	wayland?: typeof import("./wayland.ts").waylandApi;
 	/** The native GPU apps' windows (kwapps.ts): their numbers. */
 	apps?: typeof import("./kwapps.ts").appsApi;
+	mac?: typeof import("./macapps.ts").macApi;
 	/** The guest preview's Browser window (preview.ts): open(port) opens or focuses it there (false: not a port), close(), and the /vm/ URL of a guest port. */
 	preview?: { open(port?: number | string): boolean; close(): void; url(port: number, path?: string): string };
 	[key: string]: unknown;

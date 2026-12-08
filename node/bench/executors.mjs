@@ -5,8 +5,10 @@
 // with its JIT on V8 (this Node, test/kwemu-jit-host.mjs) and on Wasmtime
 // (zig-out/bin/kwemu-wasmtime, built with -Dwasmtime=DIR), then a kwnode
 // core on loopback with each of its executors (`executor = "native"` and,
-// in a kwnode built with -Dwasmtime, `"wasmtime"`) under the harness's
-// --remote, whose MIPS include the round trips.
+// in a kwnode built with -Dwasmtime, `"wasmtime"`; on a Mac with Apple
+// Silicon `"hvf"`, the CPU itself) under the harness's --remote, whose
+// times include the round trips. Each cell: the median wall time in ms
+// (MIPS do not compare: an hvf core counts nanoseconds, not instructions).
 // usage: node node/bench/executors.mjs [zig-out prefix] [--reps N]
 import { readFile } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
@@ -100,7 +102,9 @@ async function startKwnode(executor) {
 const modes = [["native (no JIT)", native], ["V8 JIT", v8]];
 if (existsSync(wasmtime)) modes.push(["Wasmtime JIT", wt]);
 if (existsSync(kwnodeBin)) {
-  for (const [name, ex] of [["kwnode native", "native"], ["kwnode Wasmtime", "wasmtime"]]) {
+  const kinds = [["kwnode native", "native"], ["kwnode Wasmtime", "wasmtime"]];
+  if (process.platform === "darwin" && process.arch === "arm64") kinds.push(["kwnode hvf", "hvf"]);
+  for (const [name, ex] of kinds) {
     const run = await startKwnode(ex);
     if (run) modes.push([name, run]);
   }
@@ -114,8 +118,9 @@ for (const c of cases) {
   for (const [, run] of modes) {
     const xs = [];
     for (let i = 0; i < reps; i++) {
+      const t0 = performance.now();
       const r = await run(elf, c.args);
-      xs.push(r.mips);
+      xs.push(performance.now() - t0);
       outs.add(r.out.replaceAll(elf, "GUEST"));
     }
     xs.sort((a, b) => a - b);

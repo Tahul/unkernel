@@ -66,6 +66,8 @@ export interface ServeKernelOptions {
 	openUsb?: (key: UsbDeviceKey) => Promise<UsbBackend | undefined>;
 	/** Starts the profiler's time sampler thread (Platform.spawnSampler), from this worker. */
 	spawnSampler?: Platform["spawnSampler"];
+	/** Node volumes' local caches (Platform.volumeCacheStore), in this worker. */
+	volumeCacheStore?: Platform["volumeCacheStore"];
 }
 
 /** How long the exit waits for saves in flight before it is reported anyway (awake time: awakeTimeout()). */
@@ -443,6 +445,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				spawnCpu: options.spawnCpu,
 				whyNoCpus: options.whyNoCpus,
 				spawnSampler: options.spawnSampler,
+				volumeCacheStore: options.volumeCacheStore,
 			}, {
 				disks: spec.disks,
 				distro: spec.distro,
@@ -465,6 +468,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				aslr: spec.aslr,
 				cpus: spec.cpus,
 				remoteLeases: spec.remoteLeases,
+				dataVolume: spec.dataVolume,
 				consoleRing: spec.console,
 				flushOutput: flush,
 				consoleSize: spec.consoleSize,
@@ -620,6 +624,15 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				});
 			} else post({ t: "synced", id: msg.id, ok: true });
 			break;
+		case "volume": {
+			const { id } = msg;
+			const op = !instance ? Promise.reject(new Error("the kernel is not running"))
+				: msg.op === "attach" ? instance.attachVolume(msg.spec) : instance.detachVolume(msg.index);
+			op.then(
+				(value) => post({ t: "disk-result", id, ok: true, value }),
+				(e) => post({ t: "disk-result", id, ok: false, error: (e as Error)?.message ?? String(e), code: (e as { code?: number }).code }));
+			break;
+		}
 		case "disk": {
 			const { id } = msg;
 			diskOp(msg.index, msg.op).then(

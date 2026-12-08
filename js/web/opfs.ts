@@ -168,3 +168,64 @@ export async function removeOpfsDisk(id: string): Promise<boolean> {
 	}
 	return true;
 }
+
+/**
+ * A node volume's local cache in OPFS (core/kwnode/volume.ts,
+ * VolumeCacheStore): kwvolcache/KEY.blocks, .state and .intents, with
+ * kwvolcache/client (this browser's client id), through synchronous
+ * handles: a dedicated worker only (opfsDiskBlocker()). Not the data
+ * disk's directory (kwdisk): nothing here touches it.
+ */
+export async function opfsVolumeCacheStore(key: string): Promise<import("../core/kwnode/volume.ts").VolumeCacheStore> {
+	const why = opfsDiskBlocker();
+	if (why) throw new OpfsUnavailableError(why);
+	const dir = await (await root()).getDirectoryHandle("kwvolcache", { create: true });
+	const open = async (name: string): Promise<OpfsSyncFile> => {
+		const f = await dir.getFileHandle(name, { create: true });
+		return await f.createSyncAccessHandle!();
+	};
+	const safe = key.replace(/[^A-Za-z0-9._-]/g, "_");
+	const idf = await open("client");
+	let id = new Uint8Array(8);
+	if (idf.read(id, { at: 0 }) !== 8) {
+		crypto.getRandomValues(id);
+		idf.write(id, { at: 0 });
+		idf.flush();
+	}
+	idf.close();
+	const blocks = await open(`${safe}.blocks`);
+	const state = await open(`${safe}.state`);
+	const intents = await open(`${safe}.intents`);
+	const whole = (f: OpfsSyncFile): Uint8Array | undefined => {
+		const n = f.getSize();
+		if (!n) return undefined;
+		const b = new Uint8Array(n);
+		f.read(b, { at: 0 });
+		return b;
+	};
+	return {
+		client: new DataView(id.buffer).getBigUint64(0, true) || 1n,
+		read(off, out) {
+			const n = blocks.read(out, { at: off });
+			if (n < out.length) out.fill(0, n);
+		},
+		write(off, data) {
+			blocks.write(data, { at: off });
+		},
+		loadState: () => whole(state),
+		saveState(st) {
+			// The blocks the state claims reach storage before it does.
+			blocks.flush();
+			(state as unknown as { truncate(n: number): void }).truncate(0);
+			state.write(st, { at: 0 });
+			state.flush();
+			(intents as unknown as { truncate(n: number): void }).truncate(0);
+			intents.flush();
+		},
+		appendIntent(rec) {
+			intents.write(rec, { at: intents.getSize() });
+			intents.flush();
+		},
+		loadIntents: () => whole(intents),
+	};
+}

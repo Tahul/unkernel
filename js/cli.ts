@@ -9,7 +9,7 @@ import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, writ
 import { writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
-import { availableParallelism } from "node:os";
+import { availableParallelism, hostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { BlockDevice } from "./core/block.ts";
@@ -35,7 +35,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatNodeReport, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, KwNode, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -57,6 +57,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
        [--node ws://HOST:PORT/#token=SECRET]... [--node-cores N] [--node-stats] [--head ws://HOST:PORT/#token=SECRET]
+       [--no-volumes | --volume NODE:NAME]... [--volume-cache SIZE] [--data-node NODE:NAME]
        [--restore FILE]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
@@ -249,6 +250,18 @@ prints at exit what crossed to each node: frames and bytes each way by type
 and by GPU stream, each remote CPU's RUN round trip (preparing it here,
 executing on the node, the network and the node's own work) and the events
 that ended its RUNs, and the swap's bytes before and after packing.
+
+The nodes' volumes (node/README.md, Volumes) are mounted in the guest at
+their configured path or /mnt/NODE/NAME: a shared one (NFS, every guest of
+the node sees its changes at once) or a block one (an ext4 disk this guest
+claims alone, /dev/wdX). --no-volumes mounts none, --volume NODE:NAME
+(repeatable) only those. A block volume keeps what it read and wrote in a
+local cache (~/.cache/unkernel/volumes, $XDG_CACHE_HOME), at most
+--volume-cache SIZE (default 20G; 0: none). --data-node NODE:NAME makes block
+volume NAME of node NODE (one of the --node ones) the guest's data disk: the
+root's changes and /data live on the node. A volume as kwnode made it becomes
+a data disk (with --data FILE: a copy of FILE, the data disk moved there);
+one that holds anything else is refused.
 
 --head URL uses a kwhead (node/head/README.md), the machine's control plane:
 the nodes it keeps that are up are used as --node ones, and the guest's kwrun
@@ -540,7 +553,8 @@ const addDisk = async (arg: string) => {
 const diskCount = () => (distro ? 1 : 0) + disks.length + diskSpecsOut.length;
 for (const spec of diskSpecs) await addDisk(spec);
 const dataPath = opt("data");
-if (dataPath) {
+// With --data-node, --data FILE is what the node's volume becomes, not a disk here.
+if (dataPath && !opt("data-node")) {
 	if (!existsSync(dataPath)) {
 		const tplPath = opt("data-template") ?? (bundled.datadisk ? undefined : path.join(root, "vendor/build/disk/kwdata.kwsparse.gz"));
 		if (tplPath && !existsSync(tplPath)) {
@@ -658,10 +672,55 @@ for (const n of nodes) {
 		process.exit(1);
 	}
 }
+const dataNode = opt("data-node");
+if (dataNode !== undefined && !/^[^:\s]+:[A-Za-z0-9._-]+$/.test(dataNode)) {
+	process.stderr.write(`[host] --data-node NODE:NAME, not ${JSON.stringify(dataNode)}\n`);
+	process.exit(1);
+}
 const nodeCores = opt("node-cores");
 if (nodeCores !== undefined && !/^\d+$/.test(nodeCores)) {
 	process.stderr.write(`[host] --node-cores N (0 or more), not ${JSON.stringify(nodeCores)}\n`);
 	process.exit(1);
+}
+/** "20G", "512M", "4096", "0" as bytes; undefined if it is not one. */
+function parseSize(v: string): number | undefined {
+	const m = /^(\d+)([KMGT]?)$/i.exec(v);
+	if (!m) return undefined;
+	return Number(m[1]) * 1024 ** "_KMGT".indexOf((m[2] || "_").toUpperCase());
+}
+// --no-volumes, --volume NODE:NAME (repeatable), --volume-cache SIZE: the nodes' volumes.
+const volumePicks = args.flatMap((a, i) => (a === "--volume" ? [args[i + 1] ?? ""] : []));
+for (const v of volumePicks) {
+	if (!/^[^:\s]+:[A-Za-z0-9._-]+$/.test(v)) {
+		process.stderr.write(`[host] --volume NODE:NAME, not ${JSON.stringify(v)}\n`);
+		process.exit(1);
+	}
+}
+const volumeCache = opt("volume-cache");
+const volumeCacheBytes = volumeCache === undefined ? undefined : parseSize(volumeCache);
+if (volumeCache !== undefined && volumeCacheBytes === undefined) {
+	process.stderr.write(`[host] --volume-cache SIZE (20G, 512M, 0), not ${JSON.stringify(volumeCache)}\n`);
+	process.exit(1);
+}
+// --data-node NODE:NAME: the node is found by its name among the --node ones.
+let dataVolume: { url: string; name: string; holder: string; cacheBytes?: number; from?: Uint8Array } | undefined;
+if (dataNode !== undefined) {
+	const [want, name] = [dataNode.slice(0, dataNode.lastIndexOf(":")), dataNode.slice(dataNode.lastIndexOf(":") + 1)];
+	let url: string | undefined;
+	for (const n of nodes) {
+		const k = await KwNode.connect(n, { client: "unkernel cli" }).catch(() => undefined);
+		const found = k?.offer.name === want;
+		k?.close();
+		if (found) {
+			url = n;
+			break;
+		}
+	}
+	if (!url) {
+		process.stderr.write(`[host] --data-node: no --node is named ${JSON.stringify(want)} (or none answered)\n`);
+		process.exit(1);
+	}
+	dataVolume = { url, name, holder: `unkernel on ${hostname()}`, cacheBytes: volumeCacheBytes ?? 20 * 2 ** 30, ...(dataPath ? { from: new Uint8Array(readFileSync(dataPath)) } : {}) };
 }
 // --head URL: a kwhead (node/head/README.md), its nodes and kwrun through it.
 const head = opt("head");
@@ -766,6 +825,12 @@ try {
 		head,
 		nodeCores: nodeCores === undefined ? undefined : Number(nodeCores),
 		nodeStats: flag("node-stats"),
+		...(dataVolume ? { dataVolume } : {}),
+		volumes: flag("no-volumes") ? false : {
+			...(volumePicks.length ? { enabled: (node: string, name: string) => volumePicks.includes(`${node}:${name}`) } : {}),
+			...(volumeCacheBytes !== undefined ? { cacheBytes: volumeCacheBytes } : {}),
+			holder: `unkernel on ${hostname()}`,
+		},
 		restore,
 		distro,
 		profile,

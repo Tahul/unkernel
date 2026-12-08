@@ -9,10 +9,13 @@
 // chunk lives in dist/_chunks/, which would resolve next to the chunk).
 
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { DiskSpec } from "../core/devices.ts";
 import type { Platform } from "../core/instance.ts";
+import type { VolumeCacheStore } from "../core/kwnode/volume.ts";
+import { fileCacheStore } from "./volume-cache.ts";
 import { BootError } from "../core/load.ts";
 import { nodeDevices } from "./devices.ts";
 import { loadTailscale } from "../core/tailscale-load.ts";
@@ -49,6 +52,12 @@ export function nodeDistroSpec(src: string | URL): DiskSpec {
 	return { kind: "http", url, readOnly: true };
 }
 
+/** Node volumes' local caches: files under $XDG_CACHE_HOME/unkernel/volumes (default ~/.cache). */
+export async function nodeVolumeCacheStore(key: string): Promise<VolumeCacheStore> {
+	const base = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
+	return fileCacheStore(join(base, "unkernel", "volumes"), key);
+}
+
 export function nodePlatform(bundledKernel: URL): Platform {
 	return {
 		defaultKernel: () => bundledKernel,
@@ -61,5 +70,6 @@ export function nodePlatform(bundledKernel: URL): Platform {
 		distroSpec: nodeDistroSpec,
 		// net.tailscale: the client is a chunk of its own, imported only then.
 		tailscale: loadTailscale,
+		volumeCacheStore: nodeVolumeCacheStore,
 	};
 }

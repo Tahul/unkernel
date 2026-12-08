@@ -7,6 +7,7 @@ export { frameToPpm } from "../core/display.ts";
 export { BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, domCodeToLinux } from "../core/input.ts";
 export { KernelInstance, createKernelOn } from "../core/instance.ts";
 export { formatNodeReport } from "../core/kwnode/report.ts";
+export { KwNode } from "../core/kwnode.ts";
 export { decodeSnapshot, encodeSnapshot } from "../core/snapshot.ts";
 export { bundledBoot, moduleIsMemory64 } from "../core/kernel.ts";
 export { smpKernelFromBundle } from "../core/kpatch.ts";

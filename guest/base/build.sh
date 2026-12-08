@@ -18,7 +18,7 @@
 #                           every distro has it (RAM-resident: keep it
 #                           small): usr/bin/kwbox (guest/src/kwbox.c: the
 #                           guest tools kwtty, kw9p, kwvsock, kwshm, kwwasi,
-#                           kwcmd, kwhotplug (guest/src/) and vtest-bridge
+#                           kwcmd, kwhotplug, kwvol (guest/src/) and vtest-bridge
 #                           (gl/bridge/vtest-bridge.c, stream link only, the
 #                           guest GL forwarder that the SDK's `gl` option
 #                           starts) as one program), usr/sbin/kw-overlay,
@@ -116,7 +116,7 @@ mkdir -p "$layer"/{data,etc/profile.d,usr/bin,usr/sbin,usr/lib/kw}
 # vtest clients to the host's renderer over kwvsock. binfmt_misc cannot
 # pass a TOOL, so kwwasi has a link of its own (relative: the layer is at
 # / in a distro's root).
-tools=(kwvsock kwshm kwtty kw9p kwwasi kwcmd kwhotplug)
+tools=(kwvsock kwshm kwtty kw9p kwwasi kwcmd kwhotplug kwvol)
 obj="$out/kwbox-obj"
 objs=()
 rm -rf "$obj"

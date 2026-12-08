@@ -3,9 +3,10 @@
 
 # node/bench
 
-`chaos.mjs` (reliability) and `proof.mjs` (performance) are described
-below; the other scripts here in [../README.md](../README.md) (the file
-table) and [../head/README.md](../head/README.md).
+`chaos.mjs` (reliability), `proof.mjs` (performance) and the volume
+scripts (`volumes.mjs`, `shared-two.mjs`, `volume-chaos.mjs`) are
+described below; the other scripts here in [../README.md](../README.md)
+(the file table) and [../head/README.md](../head/README.md).
 
 ## Reliability: fault injection (chaos.mjs)
 
@@ -690,3 +691,54 @@ ms: about 50 ms to power-gpu from this Mac.
   three boots, not chased.
 - The guest Vulkan path (no WebGPU adapter on power-gpu after the driver
   upgrade) and guest GL were not measured.
+
+## Volumes (volumes.mjs, shared-two.mjs, volume-chaos.mjs)
+
+`volumes.mjs` runs the same workloads on each volume a Debian guest
+mounts and on its tmpfs (the floor); `shared-two.mjs` runs two guests on
+one shared volume, B making a file every second (written, then renamed),
+A watching with inotifyd, timed on the host; `volume-chaos.mjs` SIGKILLs
+the node's kwnode while a guest writes 128 MiB to a block volume, then
+reads the file back after a reboot with no cache.
+
+### Results (2026-12-08, from the Mac)
+
+The raw link over ssh: power-gpu about 16 MB/s each way; ipseity to the
+Mac about 3 MB/s, the Mac to ipseity about 8 MB/s.
+
+| Mount | Write MB/s | Read MB/s | 256 random 4K ms | 1000 files: make ms | find ms | cat ms | rm ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `/kw` (power-gpu, shared) | 22.9 | 12.1 | 8298 | 38012 | 1642 | 23864 | 29636 |
+| power-gpu `work` (shared) | 25.5 | 7.7 | 12093 | 34351 | 1594 | 23588 | 28580 |
+| power-gpu `home` (block, cached) | 24.6 | 3047 | 196 | 1205 | 18 | 32 | 345 |
+| ipseity `scratch` (shared) | 10.2 | 2.9 | 21794 | 135272 | 6385 | 133362 | 90547 |
+| ipseity `disk` (block, cached) | 11.8 | 2782 | 174 | 1670 | 17 | 30 | 288 |
+| guest tmpfs (floor) | 609.5 | 12800 | 174 | 608 | 13 | 15 | 54 |
+
+Block volumes without the local cache (`--no-cache`): power-gpu 18 MB/s
+write, 10.2 read, random 3488 ms, cat 12208 ms; ipseity 11.8, 2.4, 11334
+ms, 42781 ms. With the guest's 4 MiB readahead: power-gpu 12.1 / 16.1
+MB/s, ipseity 12.7 / 2.4 MB/s.
+
+- A block volume runs at the link for new data and near the floor for
+  metadata and cached data (its file system is the guest's own).
+- A shared volume pays round trips per file (NFS open, close, create,
+  commit): 25-130 ms a small file from the Mac. Delegations do not
+  remove them.
+- shared-two (power-gpu `work`, 10 files, two runs): A told of 10 of 10,
+  each read with B's content; from B's command start to A's event, median
+  338 and 1572 ms, max 1335 and 2587 ms (B's own NFS round trips
+  included).
+- volume-chaos (power-gpu `home`): kwnode killed 3.2 s into the write;
+  the write paused and finished (9.1 s in all), and the file read back
+  after a reboot hashed the same.
+
+### Not proven
+
+- ipseity's link drops for about 15 s at times (8-12% ping loss), with
+  Tailscale's path direct and its packets kept out of the mesh; not
+  located.
+- Whether a guest's own changes to a shared volume are ever raised twice
+  (its own event and the relayed one) was not measured.
+- The page's volume settings were not run in a browser, nor a block
+  volume's hotplug in worker mode.

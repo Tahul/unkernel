@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 //! EXEC streams (node/PROTOCOL.md, Remote execution): a program of this
-//! machine, run natively in its sandbox (sandbox.zig).
+//! machine, run natively in its sandbox (sandbox.zig; sandbox_darwin.zig on
+//! macOS).
 //!
 //! Threads: the session's thread feeds the stream's DATA and its end
 //! (`feed`, `hangup`; never blocking); the stream's own thread (`run`) parses
@@ -9,12 +10,13 @@
 //! `mutex` guards only what the two share (inbox, overflow, hup).
 
 const std = @import("std");
+/// Signal numbers and wait statuses: Linux's (the wire's) on every platform.
 const linux = std.os.linux;
+const os = @import("os.zig");
 const proto = @import("proto.zig");
 const exec = @import("exec.zig");
-const sandbox = @import("sandbox.zig");
+const sandbox = if (os.is_darwin) @import("sandbox_darwin.zig") else @import("sandbox.zig");
 const Child = sandbox.Child;
-const sys = @import("sys.zig").sys;
 
 /// Client bytes a process may leave unread: the protocol has no flow control.
 const max_unread = 64 << 20;
@@ -41,8 +43,8 @@ pub const Proc = struct {
     io: std.Io,
     sink: exec.Sink,
     chan: u16,
-    /// An eventfd: client bytes or the hangup.
-    wake: linux.fd_t,
+    /// Client bytes or the hangup.
+    wake: os.Wake,
     /// Held around inbox, overflow and hup.
     mutex: std.Io.Mutex = .init,
     inbox: std.ArrayList(u8) = .empty,
@@ -50,17 +52,17 @@ pub const Proc = struct {
     hup: bool = false,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, sink: exec.Sink, chan: u16) !*Proc {
-        const fd = try sys(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+        const wake = try os.Wake.init(false);
         const p = gpa.create(Proc) catch |e| {
-            _ = linux.close(@intCast(fd));
+            wake.deinit();
             return e;
         };
-        p.* = .{ .gpa = gpa, .io = io, .sink = sink, .chan = chan, .wake = @intCast(fd) };
+        p.* = .{ .gpa = gpa, .io = io, .sink = sink, .chan = chan, .wake = wake };
         return p;
     }
 
     pub fn destroy(p: *Proc) void {
-        _ = linux.close(p.wake);
+        p.wake.deinit();
         p.inbox.deinit(p.gpa);
         p.gpa.destroy(p);
     }
@@ -86,8 +88,7 @@ pub const Proc = struct {
     }
 
     fn poke(p: *Proc) void {
-        const one: u64 = 1;
-        _ = linux.write(p.wake, std.mem.asBytes(&one), 8);
+        p.wake.poke();
     }
 
     /// The stream's whole life, on its own thread: the request, the program,
@@ -151,8 +152,7 @@ const State = struct {
     /// Moves what the session thread fed into rx.
     fn drain(st: *State) void {
         const p = st.p;
-        var c: u64 = 0;
-        _ = linux.read(p.wake, std.mem.asBytes(&c), 8);
+        p.wake.drain();
         p.mutex.lockUncancelable(p.io);
         defer p.mutex.unlock(p.io);
         st.rx.appendSlice(p.gpa, p.inbox.items) catch {
@@ -177,8 +177,8 @@ const State = struct {
                     return req;
                 }
             }
-            var pfd = [1]linux.pollfd{.{ .fd = st.p.wake, .events = linux.POLL.IN, .revents = 0 }};
-            _ = linux.poll(&pfd, 1, -1);
+            var pfd = [1]os.pollfd{.{ .fd = st.p.wake.rd, .events = os.POLL.IN, .revents = 0 }};
+            _ = os.poll(&pfd, 1, -1);
         }
     }
 
@@ -198,29 +198,29 @@ const State = struct {
         // its wake was taken: parse it now, or the first poll waits for nothing.
         st.parse(c);
         while (status == null or c.out >= 0 or c.err >= 0) {
-            var pfd: [5]linux.pollfd = undefined;
+            var pfd: [5]os.pollfd = undefined;
             var n: usize = 0;
             const want_in = c.in >= 0 and (stdin_at < st.stdin.items.len or (st.stdin_eof and !eof_sent));
             const add = struct {
-                fn f(set: *[5]linux.pollfd, k: *usize, fd: linux.fd_t, events: i16, on: bool) ?usize {
+                fn f(set: *[5]os.pollfd, k: *usize, fd: os.fd_t, events: i16, on: bool) ?usize {
                     if (!on) return null;
                     set[k.*] = .{ .fd = fd, .events = events, .revents = 0 };
                     k.* += 1;
                     return k.* - 1;
                 }
             }.f;
-            _ = add(&pfd, &n, p.wake, linux.POLL.IN, true);
-            const out_i = add(&pfd, &n, c.out, linux.POLL.IN, c.out >= 0);
-            const err_i = add(&pfd, &n, c.err, linux.POLL.IN, c.err >= 0);
+            _ = add(&pfd, &n, p.wake.rd, os.POLL.IN, true);
+            const out_i = add(&pfd, &n, c.out, os.POLL.IN, c.out >= 0);
+            const err_i = add(&pfd, &n, c.err, os.POLL.IN, c.err >= 0);
             // A pty's master twice: for its output and for room for stdin.
-            const in_i = add(&pfd, &n, c.in, linux.POLL.OUT, want_in);
-            const pid_i = add(&pfd, &n, c.status, linux.POLL.IN, status == null);
+            const in_i = add(&pfd, &n, c.in, os.POLL.OUT, want_in);
+            const pid_i = add(&pfd, &n, c.status, os.POLL.IN, status == null);
             var timeout: i32 = -1;
             if (kill_at) |t| if (!killed) {
                 const left = t - std.Io.Clock.awake.now(p.io).toNanoseconds();
                 timeout = @intCast(std.math.clamp(@divTrunc(left, std.time.ns_per_ms) + 1, 0, 10_000));
             };
-            _ = linux.poll(&pfd, n, timeout);
+            _ = os.poll(&pfd, n, timeout);
 
             st.drain();
             st.parse(c);
@@ -248,8 +248,8 @@ const State = struct {
             // stdin: what is queued, then EOF (a pty's EOF character).
             if (in_i) |i| if (c.in >= 0 and pfd[i].revents != 0) {
                 if (stdin_at < st.stdin.items.len) {
-                    const rc = linux.write(c.in, st.stdin.items[stdin_at..].ptr, st.stdin.items.len - stdin_at);
-                    switch (linux.errno(rc)) {
+                    const rc = os.write(c.in, st.stdin.items[stdin_at..].ptr, st.stdin.items.len - stdin_at);
+                    switch (os.errno(rc)) {
                         .SUCCESS => stdin_at += rc,
                         .AGAIN, .INTR => {},
                         else => {
@@ -265,7 +265,7 @@ const State = struct {
                     }
                 } else if (st.stdin_eof and !eof_sent) {
                     eof_sent = true;
-                    if (c.tty) _ = linux.write(c.in, "\x04", 1) else c.closeIn();
+                    if (c.tty) _ = os.write(c.in, "\x04", 1) else c.closeIn();
                 }
             };
             if (pid_i) |i| if (pfd[i].revents != 0) {
@@ -274,7 +274,8 @@ const State = struct {
         }
         if (failed) return;
         const s = status.?;
-        // The program's init exits 128+N when it died of signal N, as a shell reports it.
+        // The program's init exits 128+N when it died of signal N, as a shell
+        // reports it. (A Linux wait status on every platform: Child.reap.)
         const code = linux.W.EXITSTATUS(s);
         frame[9..11].* = if (linux.W.IFSIGNALED(s))
             .{ 1, @truncate(@intFromEnum(linux.W.TERMSIG(s))) }
@@ -312,10 +313,10 @@ const State = struct {
     }
 
     /// Reads what `fd` has and sends it; closes it at its end (a pty's
-    /// master reads EIO once the last process holding it is gone).
-    fn output(st: *State, c: *Child, fd: *linux.fd_t, t: Out, frame: *[9 + chunk]u8, failed: bool) void {
-        const rc = linux.read(fd.*, frame[9..].ptr, chunk);
-        switch (linux.errno(rc)) {
+    /// master reads EIO once the last process holding it is gone, or EOF on macOS).
+    fn output(st: *State, c: *Child, fd: *os.fd_t, t: Out, frame: *[9 + chunk]u8, failed: bool) void {
+        const rc = os.read(fd.*, frame[9..].ptr, chunk);
+        switch (os.errno(rc)) {
             .SUCCESS => if (rc != 0) {
                 if (!failed) st.p.sendMsg(frame, t, rc);
                 return;
@@ -324,7 +325,7 @@ const State = struct {
             else => {},
         }
         if (c.tty) c.in = -1;
-        _ = linux.close(fd.*);
+        _ = os.close(fd.*);
         fd.* = -1;
     }
 };

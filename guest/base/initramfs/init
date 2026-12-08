@@ -15,8 +15,8 @@
 #      process of it compiled, and its speed no longer depends on where a
 #      run's layout puts its hot pages in kwemu's direct-mapped data TLB;
 #      with kw.zram=, swap on zram (zram_swap below);
-#   2. /data: the data disk (ext4 labelled kwdata), if the host attached one,
-#      its file system grown to the device (kwbox growfs); with
+#   2. /data: the data disk (ext4 labelled kwdata, or kw.data=LABEL), if the
+#      host attached one, its file system grown to the device (kwbox growfs); with
 #      kw.swapfile=, swap on /data/swapfile (swap_file below);
 #   3. the distro: the block device labelled kwroot (erofs or ext4), mounted
 #      read-only at /kw/distro; /usr/lib/kw-distro names it. None, one that
@@ -75,13 +75,14 @@ base_shell() {
 	exec /bin/busybox init
 }
 
-mode= aslr=0 zram= swapfile=
+mode= aslr=0 zram= swapfile= datalabel=kwdata
 for a in $(cat /proc/cmdline); do
 	case $a in
 	kw.root=*) mode=${a#kw.root=} ;;
 	kw.zram=*) zram=${a#kw.zram=} ;;
 	kw.swapfile=*) swapfile=${a#kw.swapfile=} ;;
 	kw.aslr=*) aslr=${a#kw.aslr=} ;;
+	kw.data=*) datalabel=${a#kw.data=} ;;
 	esac
 done
 case $mode in
@@ -151,9 +152,10 @@ bylabel() {
 	return 1
 }
 
-# The data disk: noatime, commit=1, discard if the device has it, 1 s dirty
-# expiry.
-if bylabel kwdata; then
+# The data disk (the ext4 labelled kwdata, or kw.data=LABEL: a kwnode's block
+# volume as it was made, node/README.md, Volumes): noatime, commit=1, discard
+# if the device has it, 1 s dirty expiry.
+if bylabel "$datalabel"; then
 	d=$found
 	o=noatime,commit=1
 	[ "$(cat /sys/class/block/${d#/dev/}/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard
@@ -165,7 +167,7 @@ if bylabel kwdata; then
 		[ -z "$g" ] || say "kw-data: $g"
 		sysctl -q -w vm.dirty_expire_centisecs=100 vm.dirty_writeback_centisecs=100
 	else
-		say "kw-data: cannot mount $d (LABEL=kwdata) on /data"
+		say "kw-data: cannot mount $d (LABEL=$datalabel) on /data"
 	fi
 fi
 

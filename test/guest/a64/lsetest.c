@@ -8,7 +8,7 @@
  * Rt, Rt = XZR (ST<op>), Rs = XZR, Rn = SP, Rn == Rs, Rn == Rt, overlapping
  * CASP pairs). Each instruction word is written into an executable page
  * between a few fixed words and run there (DC CVAU + IC IVAU by
- * __builtin___clear_cache), on registers x0..x7 loaded from and stored back
+ * sync_code), on registers x0..x7 loaded from and stored back
  * to an array; one hash per form over the registers and the 48 bytes
  * around the access, compared with qemu-aarch64 by test/a64-test.mjs. A few
  * known answers set the exit status (1 if one fails).
@@ -21,6 +21,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+
+/*
+ * Makes code just written at [b, e) visible to instruction fetch, the
+ * architecture's sequence (DC CVAU, DSB ISH, IC IVAU, DSB ISH, ISB). Not
+ * __builtin___clear_cache: Zig 0.16's compiler-rt omits the DSB after IC
+ * IVAU, and real cores (a kwnode's on Hypervisor.framework) then run the
+ * stale word.
+ */
+static void sync_code(void *b, void *e) {
+    for (uintptr_t a = (uintptr_t)b & ~(uintptr_t)63; a < (uintptr_t)e; a += 64)
+        __asm__ volatile("dc cvau, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uintptr_t a = (uintptr_t)b & ~(uintptr_t)63; a < (uintptr_t)e; a += 64)
+        __asm__ volatile("ic ivau, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
 
 typedef uint64_t u64;
 typedef uint32_t u32;
@@ -50,7 +66,7 @@ static void put_word(u32 w) {
     page[2] = w;
     page[3] = 0x910001ff; /* add sp, x15, #0 */
     page[4] = 0xd65f03c0; /* ret */
-    __builtin___clear_cache((char *)page, (char *)(page + 5));
+    sync_code((char *)page, (char *)(page + 5));
 }
 
 static void call_page(void) {

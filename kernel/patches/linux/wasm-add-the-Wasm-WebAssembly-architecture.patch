@@ -238,7 +238,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/uapi/asm/sve_context.h |   64 ++
  arch/wasm/include/uapi/asm/ucontext.h    |   33 +
  arch/wasm/include/uapi/asm/unistd.h      |   23 +
- arch/wasm/kernel/Makefile                |   31 +
+ arch/wasm/kernel/Makefile                |   32 +
  arch/wasm/kernel/Makefile.syscalls       |    6 +
  arch/wasm/kernel/asm-offsets.c           |   20 +
  arch/wasm/kernel/cpu.c                   |  199 ++++
@@ -247,6 +247,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/irq.c                   |  387 +++++++
  arch/wasm/kernel/irqflags.c              |   10 +
  arch/wasm/kernel/kwemu_stub.c            |   51 +
+ arch/wasm/kernel/kwnotify.c              |  163 +++
  arch/wasm/kernel/park.c                  | 1277 ++++++++++++++++++++++
  arch/wasm/kernel/process.c               |  552 ++++++++++
  arch/wasm/kernel/prof.c                  |  314 ++++++
@@ -276,7 +277,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 +++
  scripts/Makefile.clang                   |    1 +
- 107 files changed, 11366 insertions(+)
+ 108 files changed, 11530 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -355,6 +356,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  create mode 100644 arch/wasm/kernel/irq.c
  create mode 100644 arch/wasm/kernel/irqflags.c
  create mode 100644 arch/wasm/kernel/kwemu_stub.c
+ create mode 100644 arch/wasm/kernel/kwnotify.c
  create mode 100644 arch/wasm/kernel/park.c
  create mode 100644 arch/wasm/kernel/process.c
  create mode 100644 arch/wasm/kernel/prof.c
@@ -5362,7 +5364,7 @@ diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/Makefile
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,32 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +extra-y += vmlinux.lds
@@ -5372,6 +5374,7 @@ new file mode 100644
 +obj-y += head.o
 +obj-y += irq.o
 +obj-y += irqflags.o
++obj-$(CONFIG_FSNOTIFY) += kwnotify.o
 +obj-$(CONFIG_KW_PARK) += park.o
 +obj-y += process.o
 +obj-y += prof.o
@@ -6326,6 +6329,174 @@ new file mode 100644
 +	*block = 0;
 +	return 0;
 +}
+diff --git a/arch/wasm/kernel/kwnotify.c b/arch/wasm/kernel/kwnotify.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/kwnotify.c
+@@ -0,0 +1,163 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * /proc/kw-notify: changes another machine made to files the guest has
++ * mounted over NFS (a kwnode's shared volume; node/README.md, Volumes),
++ * raised as the guest's own inotify and fanotify events. The guest's
++ * kw-volumes writes lines "KIND PATH": C (created) or D (deleted) PATH,
++ * the directory's entry; M (written) or A (attributes) PATH, the file.
++ *
++ * For each, the attributes of the file (C, D: its directory) are fetched
++ * from the server again (a forced getattr), which also drops the NFS
++ * client's stale data and directory caches. The event is raised only for
++ * news, not a change the guest made itself and already knows of: M or A
++ * (FS_MODIFY or FS_ATTRIB on the file, and to its directory's watchers)
++ * when the file's attributes changed; C (FS_CREATE on the directory with
++ * the name) when the guest's dentry cache has no positive dentry for the
++ * name (a negative one is dropped); D (FS_DELETE) when it has a positive
++ * one (dropped), or none and the directory's attributes changed. The
++ * dentry cache decides C and D as attributes cannot: a lookup between two
++ * of the node's batches (a create, then a rename) refreshes the
++ * directory's attributes, and its change would go unseen. A write is one
++ * batch: a directory found changed once counts as changed for the batch's
++ * other entries in it. Root only; a line it cannot use is skipped.
++ */
++
++#include <linux/fs.h>
++#include <linux/fsnotify.h>
++#include <linux/namei.h>
++#include <linux/proc_fs.h>
++#include <linux/slab.h>
++#include <linux/stat.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#define KW_NOTIFY_LINE	(PATH_MAX + 4)
++
++/* Whether @p's attributes on the server differ from the cached ones. */
++static bool kw_notify_changed(const struct path *p)
++{
++	const u32 want = STATX_CHANGE_COOKIE | STATX_MTIME | STATX_CTIME | STATX_SIZE;
++	struct kstat before, after;
++
++	if (vfs_getattr(p, &before, want, AT_STATX_DONT_SYNC) ||
++	    vfs_getattr(p, &after, want, AT_STATX_FORCE_SYNC))
++		return false;
++	if (before.result_mask & after.result_mask & STATX_CHANGE_COOKIE)
++		return before.change_cookie != after.change_cookie;
++	return !timespec64_equal(&before.mtime, &after.mtime) ||
++	       !timespec64_equal(&before.ctime, &after.ctime) ||
++	       before.size != after.size;
++}
++
++/* The directories this write found changed (kw_notify_write()'s batch). */
++#define KW_NOTIFY_DIRS	8
++struct kw_notify_batch {
++	struct inode *dirs[KW_NOTIFY_DIRS];
++	bool changed[KW_NOTIFY_DIRS];
++	unsigned int n;
++};
++
++static bool kw_notify_dir_changed(struct kw_notify_batch *b, const struct path *p)
++{
++	struct inode *dir = d_inode(p->dentry);
++	unsigned int i;
++	bool changed;
++
++	for (i = 0; i < b->n; i++)
++		if (b->dirs[i] == dir)
++			return b->changed[i];
++	changed = kw_notify_changed(p);
++	if (b->n < KW_NOTIFY_DIRS) {
++		b->dirs[b->n] = dir;
++		b->changed[b->n++] = changed;
++	}
++	return changed;
++}
++
++static void kw_notify_one(struct kw_notify_batch *b, char kind, char *name)
++{
++	struct path p;
++	u32 mask;
++
++	if (kind == 'M' || kind == 'A') {
++		if (kern_path(name, 0, &p))
++			return;
++		if (kw_notify_changed(&p))
++			fsnotify_dentry(p.dentry, kind == 'M' ? FS_MODIFY : FS_ATTRIB);
++		path_put(&p);
++	} else if (kind == 'C' || kind == 'D') {
++		char *slash = strrchr(name, '/');
++		struct dentry *known;
++		bool dir_changed, news;
++		struct qstr q;
++		struct path child;
++
++		if (!slash || !slash[1] || slash == name)
++			return;
++		*slash = 0;
++		if (kern_path(name, LOOKUP_DIRECTORY, &p))
++			return;
++		q = (struct qstr)QSTR_INIT(slash + 1, strlen(slash + 1));
++		known = try_lookup_noperm(&q, p.dentry);
++		if (IS_ERR(known))
++			known = NULL;
++		/* Refreshes the directory (its listing) either way. */
++		dir_changed = kw_notify_dir_changed(b, &p);
++		if (kind == 'C')
++			news = !known || d_is_negative(known);
++		else
++			news = known ? d_is_positive(known) : dir_changed;
++		if (known) {
++			if (news)
++				d_invalidate(known);
++			dput(known);
++		}
++		if (news) {
++			mask = kind == 'C' ? FS_CREATE : FS_DELETE;
++			*slash = '/';
++			if (kind == 'C' && !kern_path(name, 0, &child)) {
++				if (d_is_dir(child.dentry))
++					mask |= FS_ISDIR;
++				path_put(&child);
++			}
++			fsnotify_name(mask, d_inode(p.dentry), FSNOTIFY_EVENT_INODE,
++				      d_inode(p.dentry), &q, 0);
++		}
++		path_put(&p);
++	}
++}
++
++static ssize_t kw_notify_write(struct file *file, const char __user *ubuf,
++			       size_t count, loff_t *ppos)
++{
++	char *buf, *line, *next;
++	size_t n = min_t(size_t, count, 64 * 1024);
++	struct kw_notify_batch b = { .n = 0 };
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	buf = memdup_user_nul(ubuf, n);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	for (line = buf; line && *line; line = next) {
++		next = strchr(line, '\n');
++		if (next)
++			*next++ = 0;
++		if (strlen(line) > 2 && line[1] == ' ' && strlen(line) < KW_NOTIFY_LINE)
++			kw_notify_one(&b, line[0], line + 2);
++	}
++	kfree(buf);
++	return n;
++}
++
++static const struct proc_ops kw_notify_ops = {
++	.proc_write	= kw_notify_write,
++	.proc_lseek	= noop_llseek,
++};
++
++static int __init kw_notify_init(void)
++{
++	proc_create("kw-notify", 0200, NULL, &kw_notify_ops);
++	return 0;
++}
++fs_initcall(kw_notify_init);
 diff --git a/arch/wasm/kernel/park.c b/arch/wasm/kernel/park.c
 new file mode 100644
 --- /dev/null

@@ -33,6 +33,7 @@
 // the document, as the old dialog's were.
 import { useEffect, useRef, useState } from "react";
 import { KW } from "../kw.ts";
+import { useNodeVolumes } from "./Options.tsx";
 import { connectSerial, disconnectSerial, useSerial } from "../serial.ts";
 import { addBluetoothDevice, forgetBluetoothDevice, parseUuids, setBluetoothAdapter, setBluetoothUuids, useBluetooth, type AdapterId, type BluetoothView } from "../bluetooth.ts";
 import { connectUsb, disconnectUsb, useUsb } from "../usb.ts";
@@ -148,6 +149,9 @@ function Network() {
 function DataDisk() {
 	const ui = KW.ui!;
 	const safeNote = useStore((s) => s.safeNote);
+	const o = useStore((s) => s.options);
+	const blocks = (useNodeVolumes() ?? []).filter((v) => v.mode === "block");
+	const [target, setTarget] = useState("");
 	const file = useRef<HTMLInputElement>(null);
 	const safe = KW.config.root === "initramfs";
 	return (
@@ -164,6 +168,25 @@ function DataDisk() {
 				<input ref={file} type="file" id="data-file" accept=".gz,.kwsparse,application/gzip,application/octet-stream" hidden
 					onChange={(e) => { const f = e.currentTarget.files?.[0]; if (f) ui.dataImport(f); }} />
 			</div>
+			{(blocks.length > 0 || o.datanode) && (
+				<div className="mt-3 flex flex-wrap items-center gap-2 text-[12.5px]">
+					<label htmlFor="data-where">Kept</label>
+					<select id="data-where" className="field h-8 px-2" value={o.datanode} onChange={(e) => ui.setOption("datanode", e.target.value)}>
+						<option value="">in this browser</option>
+						{blocks.map((v) => <option key={`${v.node}:${v.name}`} value={`${v.node}:${v.name}`}>on {v.node}, volume {v.name}</option>)}
+					</select>
+					{!o.datanode && blocks.length > 0 && (
+						<>
+							<select id="data-move-to" aria-label="Volume to move the data disk to" className="field h-8 px-2" value={target} onChange={(e) => setTarget(e.target.value)}>
+								<option value="">Move it to…</option>
+								{blocks.map((v) => <option key={`${v.node}:${v.name}`} value={`${v.node}:${v.name}`}>{v.node}, volume {v.name}</option>)}
+							</select>
+							<button id="data-move" type="button" className="btn btn-sm" disabled={!target} onClick={() => ui.dataMove(target)}>Move</button>
+						</>
+					)}
+					<small className="w-full text-[11.5px] text-faint">On a resource machine's block volume, /data and your root changes live on that machine (cached here): the same system from any browser. Changing where only takes effect at the next boot; Move copies this browser's disk there first.</small>
+				</div>
+			)}
 		</>
 	);
 }

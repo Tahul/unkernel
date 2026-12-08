@@ -40,8 +40,8 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
  drivers/block/Kconfig  |   9 +
  drivers/block/Makefile |   1 +
- drivers/block/kwblk.c  | 405 +++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 415 insertions(+)
+ drivers/block/kwblk.c  | 458 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 468 insertions(+)
  create mode 100644 drivers/block/kwblk.c
 
 diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
@@ -78,7 +78,7 @@ diff --git a/drivers/block/kwblk.c b/drivers/block/kwblk.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/block/kwblk.c
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,458 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwblk: host-backed block devices for unkernel.
@@ -120,7 +120,14 @@ new file mode 100644
 + * KWBLK_F_ANY_CPU is taken from the host again after a restore
 + * (kwblk_restored()).
 + *
-+ * Disks are named wda, wdb, ... and probed once at boot from the host's list.
++ * Disks are named wda, wdb, ... after their index in the host's list,
++ * probed at boot and again whenever the host's list changes (hotplug: a
++ * node's volume attached or detached while the guest runs). The host bumps
++ * wasm_driver_block_changes() and raises WASM_IRQ_BLOCK; the handler sees
++ * the new count and queues a rescan on CPU 0 (where the imports answer),
++ * which adds the disks that appeared, removes those that went (the host
++ * fails their requests from then on) and updates the size of those that
++ * grew.
 + */
 +
 +#include <linux/blk-mq.h>
@@ -131,6 +138,7 @@ new file mode 100644
 +#include <linux/module.h>
 +#include <linux/notifier.h>
 +#include <linux/slab.h>
++#include <linux/workqueue.h>
 +#include <asm/irq.h>
 +#include <asm/wasm.h>
 +
@@ -185,6 +193,8 @@ new file mode 100644
 +	__unkernel_import(wasm_driver_block_submit);
 +struct kwblk_req *wasm_driver_block_reap(void)
 +	__unkernel_import(wasm_driver_block_reap);
++u32 wasm_driver_block_changes(void)
++	__unkernel_import(wasm_driver_block_changes);
 +
 +struct kwblk_dev {
 +	u32 index;
@@ -194,8 +204,11 @@ new file mode 100644
 +};
 +
 +static int kwblk_major;
-+static unsigned int kwblk_ndevs;
 +static struct kwblk_dev *kwblk_devs[KWBLK_MAX_DEVS];
++/* The host's change count at the last scan (CPU 0's). */
++static u32 kwblk_seen;
++static void kwblk_rescan(struct work_struct *work);
++static DECLARE_WORK(kwblk_rescan_work, kwblk_rescan);
 +
 +/* Hand @rq to the host, or end it if the host finished it at once. */
 +static void kwblk_submit(struct request *rq)
@@ -336,6 +349,10 @@ new file mode 100644
 +				   errno_to_blk_status(req->status));
 +		any = true;
 +	}
++	if (READ_ONCE(kwblk_seen) != wasm_driver_block_changes()) {
++		schedule_work_on(0, &kwblk_rescan_work);
++		any = true;
++	}
 +	return any ? IRQ_HANDLED : IRQ_NONE;
 +}
 +
@@ -347,7 +364,7 @@ new file mode 100644
 +	.owner		= THIS_MODULE,
 +};
 +
-+static int __init kwblk_add(u32 index, const struct kwblk_info *info)
++static int kwblk_add(u32 index, const struct kwblk_info *info)
 +{
 +	struct queue_limits lim = {
 +		.max_hw_sectors		= 1024,		/* 512 KiB */
@@ -407,6 +424,7 @@ new file mode 100644
 +		info->size >> 20, info->flags & KWBLK_F_RO ? ", ro" : "",
 +		info->flags & KWBLK_F_FLUSH ? ", flush" : "",
 +		info->flags & KWBLK_F_DISCARD ? ", discard" : "");
++	kwblk_devs[index] = kd;
 +	return 0;
 +
 +out_disk:
@@ -451,6 +469,43 @@ new file mode 100644
 +};
 +#endif
 +
++static void kwblk_remove(u32 index)
++{
++	struct kwblk_dev *kd = kwblk_devs[index];
++
++	kwblk_devs[index] = NULL;
++	pr_info("kwblk: %s: detached\n", kd->disk->disk_name);
++	/* Waits for its requests: the host fails them now. */
++	del_gendisk(kd->disk);
++	put_disk(kd->disk);
++	blk_mq_free_tag_set(&kd->tag_set);
++	kfree(kd);
++}
++
++/* Process context on CPU 0: the host's list as it is now. */
++static void kwblk_rescan(struct work_struct *work)
++{
++	struct kwblk_info info;
++	u32 i;
++
++	WRITE_ONCE(kwblk_seen, wasm_driver_block_changes());
++	for (i = 0; i < KWBLK_MAX_DEVS; i++) {
++		struct kwblk_dev *kd = kwblk_devs[i];
++		bool present;
++
++		memset(&info, 0, sizeof(info));
++		present = wasm_driver_block_info(i, &info) >= 0 && info.size;
++		if (kd && !present)
++			kwblk_remove(i);
++		else if (!kd && present)
++			kwblk_add(i, &info);
++		else if (kd && info.size != kd->info.size) {
++			kd->info.size = info.size;
++			set_capacity_and_notify(kd->disk, info.size >> SECTOR_SHIFT);
++		}
++	}
++}
++
 +static int __init kwblk_init(void)
 +{
 +	struct kwblk_info info;
@@ -468,14 +523,12 @@ new file mode 100644
 +		return err;
 +	}
 +
++	kwblk_seen = wasm_driver_block_changes();
 +	for (i = 0; i < KWBLK_MAX_DEVS; i++) {
 +		memset(&info, 0, sizeof(info));
-+		if (wasm_driver_block_info(i, &info) < 0)
-+			break;
-+		if (!info.size)
++		if (wasm_driver_block_info(i, &info) < 0 || !info.size)
 +			continue;
-+		if (!kwblk_add(i, &info))
-+			kwblk_ndevs++;
++		kwblk_add(i, &info);
 +	}
 +#ifdef CONFIG_SMP
 +	/* Run in kwparkd, on CPU 0, before any other task resumes. */

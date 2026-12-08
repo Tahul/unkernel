@@ -608,7 +608,8 @@ The files are in `guest/distro/alpine/rootfs/`.
   `/etc/X11/kw-kms.conf`, not read by default, names the modesetting
   driver with glamor on `/dev/dri/card0` instead (gl.md, The DRM path):
   `Xorg :0 -config kw-kms.conf`.
-- **Data disk**: the base mounts a `kwdata` disk at `/data` and keeps the
+- **Data disk**: the base mounts a `kwdata` disk (or the label
+  `kw.data=LABEL` names: a kwnode's block volume) at `/data` and keeps the
   root's changes in `/data/distros/alpine/` (data-disk.md).
 - **Known upstream crash, not ours**: `time nosuchcmd` prints status 127
   and then segfaults at address 0 (exit 139; checked 2026-11-19, busybox
@@ -637,7 +638,10 @@ of its own with its `main` renamed (`-Dmain=kwtty_main`, so each still
 builds alone, as `test/wasi-binfmt.ts` and `gl/bridge/build-guest.sh` do).
 136 KB against 348 KB as seven programs (vtest-bridge adds 12 KB to it, 67
 KB alone; 2026-11-22). Callers name it: `kwbox TOOL ARGS` with TOOL `tty`,
-`9p`, `vsock`, `shm`, `wasi`, `cmd`, `hotplug` (kwhotplug, which rc starts) or `vtest` (the GL forwarder, which
+`9p`, `vsock`, `shm`, `wasi`, `cmd`, `hotplug` (kwhotplug, which rc starts), `vol` (kwvol: `notify` relays
+the kwnodes' changes to shared volumes from vsock port 1025 to the kernel's
+`/proc/kw-notify`, `fscache DIR` keeps FS-Cache bound to DIR; the SDK runs
+both, node/README.md, Volumes) or `vtest` (the GL forwarder, which
 serves Mesa's vtest socket; `gl` would also name virtio-gpu's path, which
 has no forwarder), or `growfs DEV DIR` (in `kwbox.c`: grows the ext4 on
 DEV mounted at DIR to DEV's size; the base's `/init` runs it on `/data`). The tool runs with argv[0] and the process name (comm)

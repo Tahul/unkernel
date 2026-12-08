@@ -23,7 +23,8 @@ gpu_vk = "tcp:127.0.0.1:10210"        # node test/vk/relay.mjs --gpu
 gpu_gl = "unix:/run/kwnode/gl.sock"   # test/gl/stream-relay.js; empty: no GL
 gpu_smi = "tcp:127.0.0.1:10212"       # node smi-relay.mjs: the guest's nvidia-smi, read-only; empty: none
 gpu_frames = "tcp:127.0.0.1:10213"    # relay.mjs --frames-port: Vulkan frames encoded here; empty: read back
-executor = "native"        # or "wasmtime": kwemu's JIT on Wasmtime (a build with -Dwasmtime; Executors)
+display = "unix:/Users/kwuser/Library/Application Support/kwdisplay/kwdisplay.sock"  # macOS: kwdisplay (DISPLAY.md); empty: none
+executor = "native"        # or "wasmtime": kwemu's JIT on Wasmtime (a build with -Dwasmtime); "hvf": the CPU (macOS; Executors)
 listen = "0.0.0.0:7443"
 token  = "change-me"       # required; clients present it in their hello
 allow_origins = ["https://unkernel.example"]   # browsers' Origin ("*": any)
@@ -43,7 +44,8 @@ page's origin, e.g. `["https://unkernel.example"]`. `tailscale serve
 
 kwnode refuses a config that asks for more cores or memory than the machine
 gives (its CPUs and memory, within its cgroup's `cpu.max` and `memory.max`
-in a container), or has no token. It serves WebSocket (`ws://`; put TLS in
+in a container; on macOS hw.memsize), or has no token. It runs on Linux and
+macOS (macOS nodes, below). It serves WebSocket (`ws://`; put TLS in
 front, e.g. a tunnel or a reverse proxy, for a page served over https) and
 raw TCP on the same port. Several guests lease it at once, each part of its
 cores and memory (the SDK leases a core count's share of the free memory);
@@ -52,7 +54,7 @@ a guest uses several nodes, their cores one CPU range after another.
 | File | What |
 | --- | --- |
 | `src/main.zig` | the command line, the config checked against the machine, the listener |
-| `src/machine.zig` | what the machine gives: CPUs and memory, within its cgroup's limits |
+| `src/machine.zig` | what the machine gives: CPUs and memory, within its cgroup's limits (sysctl and the VM statistics on macOS) |
 | `src/config.zig` | kwnode.toml (a flat TOML subset), the services' names and ranges |
 | `src/session.zig` | a connection: its handshake, its frames dispatched, its teardown; the hello watchdog |
 | `src/lease.zig` | leases: the cores and memory shared between guests, joins, which connection runs each core, the swap store's messages |
@@ -61,6 +63,7 @@ a guest uses several nodes, their cores one CPU range after another.
 | `src/relay.zig` | GPU and SERVICE streams: bytes relayed to a local socket, on a thread of their own |
 | `src/proc.zig` | EXEC streams: a program's stdio, signals and exit, on a thread of its own |
 | `src/sandbox.zig` | the EXEC sandbox: bubblewrap once, the zygote's client, a program's stdio |
+| `src/sandbox_darwin.zig` | the EXEC sandbox on macOS: posix_spawn under sandbox-exec, a pty as controlling terminal (`kwnode --ctty`), guest paths onto shared volumes |
 | `src/zygote.zig` | the zygote in the sandbox: a PID and mount namespace per program, the drop to kwuser, its exec |
 | `src/proto.zig` | frames and page encodings |
 | `src/transport.zig` | the connection: raw TCP or WebSocket, KWNODE_NET, keepalive |
@@ -68,9 +71,15 @@ a guest uses several nodes, their cores one CPU range after another.
 | `src/wasmtime_exec.zig` | the Wasmtime executor: a store per core, the host of kwemu's JIT imports (`wasmtime_stub.zig` without `-Dwasmtime`) |
 | `src/exec_wasm.zig` | the wasm64 module it runs: kwemu with its JIT, embedded in kwnode |
 | `src/swap.zig` | the swap store |
+| `src/volume.zig` | volumes: block images, their claims and I/O pool, shared volumes' exports and change watcher |
+| `src/fsevents.zig` | a shared volume's change watcher on macOS: FSEvents as inotify's records |
+| `src/pack.zig` | pages packed for the wire (zero pages, deflate) on contiguous buffers |
+| `src/docker.zig` | a guest's attached containers removed with its lease |
 | `src/wasmtime_host.zig` | `kwemu-wasmtime`: the kwemu harness's JIT build on Wasmtime |
 | `src/wasmtime_common.zig` | what those two share: the engine's features, errors, function types |
 | `src/log.zig`, `src/sys.zig` | the log (a line on stderr per event); raw system calls' results as errors |
+| `src/os.zig`, `src/os_darwin.zig` | the system calls of the portable code: std.os.linux's on Linux, libSystem's under the same names and conventions on macOS |
+| `macos/install.sh` | a macOS node's setup: kwuser, the LaunchAgent, the exports, nfsd (macOS nodes) |
 | `smi-relay.mjs` | `gpu_smi`: this machine's `nvidia-smi`, read-only queries only |
 | `kwapp` | a program on the GPU in a headless X server, its screen streamed as NVENC video (Native GPU apps) |
 | `bench/executors.mjs` | the executors compared on the kwemu benchmark guests |
@@ -101,7 +110,8 @@ The SDK side: `js/core/kwnode.ts` (the client; the head uses it too) and
 kernel's worker to the thread that holds the nodes. Tests (`pnpm
 test:kwnode`): `test/kwnode-sdk.test.ts` (no node) and
 `test/kwnode-live.test.ts` (a loopback node: `zig build` first; kwrun as
-root, set up as in Remote execution). The kernel side: `KW_REMOTE_CPUS` in arch/wasm
+root, set up as in Remote execution; on macOS EXEC of macOS's programs
+instead, as the test's user). The kernel side: `KW_REMOTE_CPUS` in arch/wasm
 (kernel/patches/linux).
 
 Tests: `zig build kwnode-test` (unit tests: config, page encodings,
@@ -109,8 +119,8 @@ WebSocket messages, the swap store, a core's evictions; then
 `test/kwnode.test.ts`: the config checks, handshake, leases, GPU and
 service streams, simulated delay, STATS, the harness's guests on a remote
 core against local runs, and EXEC (as root, on a machine set up as in
-Remote execution; skipped elsewhere); Linux only). The kernel paths were
-checked by hand (Measurements, below).
+Remote execution; on macOS as the test's user; skipped elsewhere); Linux
+and macOS). The kernel paths were checked by hand (Measurements, below).
 
 STATS (PROTOCOL.md, Statistics) reports the frames by type and direction
 since the node started and per lease, and each leased core's RUNs, time
@@ -244,8 +254,8 @@ bytes per frame.
 
 `/kw` is one tree, at the same path on every machine and in the guest:
 power-gpu exports `/srv/kw` over NFSv4.2 (knfsd) and bind-mounts it at
-`/kw`; ipseity mounts it at `/kw` over the tailnet; the guest mounts it
-through a node's `nfs` service. `/kw/home/<user>` is a user's home,
+`/kw`; ipseity mounts it at `/kw` over the tailnet; the guest mounts it as
+power-gpu's shared volume `kw` (Volumes, below: `kw=/srv/kw:/kw`). `/kw/home/<user>` is a user's home,
 `/kw/data` shared data. Every write is the user `kwuser` (uid and gid 2900
 on every machine): the export squashes all clients to it, so the guest's
 root and a node's programs own the same files.
@@ -254,17 +264,19 @@ root and a node's programs own the same files.
 # the server (power-gpu): nfs-kernel-server
 groupadd -g 2900 kwuser && useradd -r -u 2900 -g 2900 -M -d /kw/home/user -s /usr/sbin/nologin kwuser
 mkdir -p /srv/kw/home/user /srv/kw/data /kw && chown -R kwuser:kwuser /srv/kw
-O=rw,fsid=0,no_subtree_check,all_squash,anonuid=2900,anongid=2900
-echo "/srv/kw 127.0.0.1($O,insecure) 100.120.65.76($O) 100.93.67.108($O)" >> /etc/exports
+O=rw,no_subtree_check,all_squash,anonuid=2900,anongid=2900
+echo "/srv/kw 100.120.65.76($O) 100.93.67.108($O)" >> /etc/exports   # 127.0.0.1: kwnode's (Volumes)
 printf '[nfsd]\nvers3=n\n' > /etc/nfs.conf.d/kw.conf       # NFSv4 only
 echo '/srv/kw /kw none bind 0 0' >> /etc/fstab && mount /kw
 systemctl restart nfs-server
 # a client (ipseity): nfs-common, the same kwuser
-echo '100.120.65.76:/ /kw nfs4 vers=4.2,_netdev,nofail,x-systemd.mount-timeout=30s 0 0' >> /etc/fstab
+echo '100.120.65.76:/srv/kw /kw nfs4 vers=4.2,_netdev,nofail,x-systemd.mount-timeout=30s 0 0' >> /etc/fstab
 mount /kw
 ```
 
-Only loopback and the two tailnet addresses may mount it. Loopback is
+Only loopback and the two tailnet addresses may mount it. No export is
+`fsid=0`: each is mounted by its own path (`/srv/kw`), so the node's other
+shared volumes are reachable too. Loopback, which kwnode exports, is
 `insecure` (a source port above 1023): kwnode relays the guest's NFS from
 an ordinary socket. A guest that holds a lease on power-gpu's kwnode can
 thus read and write all of `/kw`, as its token's holder can anyway.
@@ -280,7 +292,8 @@ work):
 | power-gpu, `/kw` (the bind mount) | 90 MB/s | 191 MB/s |
 | power-gpu, its own disk | 359 MB/s | 213 MB/s |
 
-Guest side: the SDK (`js/core/kwnode/network.ts`) serves the first node's
+Guest side, for a node from before volumes (with them, Volumes below): the
+SDK (`js/core/kwnode/network.ts`) serves the first node's
 `nfs` service at `10.0.2.4:2049` in the guest's network, each guest TCP
 connection a SERVICE stream (in worker mode the worker's network relays
 them to the thread that holds the node, `js/core/net-services.ts`), and
@@ -292,6 +305,78 @@ minute). The kernel has the
 NFSv4.2 client (no v2, v3 or v4.0). From the Debian guest on the Mac to
 power-gpu (8 ms round trip; 100 MiB `dd`, 2026-12-07): 23 MB/s written
 (`conv=fsync`), 43 MB/s read after dropping caches.
+
+## Volumes
+
+A node lists storage that guests mount, each volume in a directory of its
+own choosing (not `/kw`):
+
+```toml
+volumes = ["kw=/srv/kw:/kw", "work=/srv/kw-volumes/work", "home=/srv/kw-volumes/disks:200G:block"]
+```
+
+`NAME=DIR[:SIZE][:/GUEST/PATH][:block]`. Every guest of the node mounts
+each one at its path (default `/mnt/NODE/NAME`), where `df -h` lists it,
+as soon as the node is connected (no reboot):
+
+```
+10.0.2.100:/srv/kw                  3.6T  651G  2.8T  19% /kw
+10.0.2.100:/srv/kw-volumes/work     3.6T  651G  2.8T  19% /mnt/power-gpu/work
+/dev/wdb                            196G   28K  196G   1% /mnt/power-gpu/home
+10.0.2.101:/srv/kw-volumes/scratch  407G  340G   47G  89% /mnt/ipseity/scratch
+/dev/wdc                             20G   24K   20G   1% /mnt/ipseity/disk
+```
+
+- **Shared** (the default): DIR itself, plain files on the node, which
+  every guest of the node, and its programs (kwrun, Docker), see at once.
+  kwnode exports it with the node's NFS server (`nfs-kernel-server`; it
+  writes `/etc/exports.d/kwnode-NAME.exports` at start, for 127.0.0.1, all
+  users squashed to kwuser) and the guest mounts it over NFSv4.2 through
+  the node's `nfs` service, at the node's own address in the guest's
+  network (port 2049 there). While one guest alone uses a file, the
+  server's delegation lets it work on it locally; when another touches
+  it, the server recalls it and the change shows. kwnode watches the
+  tree (a WATCH stream: inotify on each directory, changes gathered for
+  20 ms) and the guest's kernel turns each change another machine made
+  into the guest's own inotify event (`/proc/kw-notify`, which `kwbox vol
+  notify` writes): editors and file watchers see other guests' writes. With
+  a data disk, file data is kept there across boots (FS-Cache, `-o fsc`,
+  `kwbox vol fscache`). `df` shows the node's file system; SIZE does not
+  apply.
+- **Block** (`:block`): DIR/NAME.img, a sparse ext4 image of SIZE that
+  kwnode makes with `mkfs.ext4` the first time (lazy: a terabyte in under
+  a second; `e2fsprogs`) and grows when SIZE is raised (the guest grows its
+  file system as it mounts it; shrinking is refused). One guest at a time
+  claims it (another is told who holds it); the claim lasts while its
+  connection does and 60 s after, so a reload or a lost link takes it up
+  again, and kwnode keeps it across its own restarts (DIR/NAME.meta). The
+  guest attaches it while it runs (kwblk hotplug), mounts it as ext4 and
+  trims it hourly (the node punches the holes out of the image). Its
+  requests go many at once (the kernel's queue of 32, 512 KiB each, 4 MiB
+  of readahead), zero pages cost a bit, and they are deflated while the
+  link is slower than deflate (60 MB/s). The file system runs in the
+  guest: a file's metadata, once read, costs nothing more on the wire. A
+  local cache keeps what was read and written (OPFS in the browser, a
+  quarter of the page's quota; `~/.cache/unkernel/volumes` with the CLI,
+  20 GiB), write-through and valid while the image and its generation
+  are those it was made under (the generation changes when another
+  client claims it, or when the image changed outside kwnode: its mtime).
+  A lost node is waited for 60 s (I/O pauses, then resumes on the claim),
+  then I/O fails and ext4 remounts read-only.
+- **The data disk** on a block volume (CLI `--data-node NODE:NAME`, the
+  page's Settings, Data disk): the guest's root changes and `/data` live
+  on the node, the same system from any browser or machine. A volume as
+  kwnode made it is used as it is (`kw.data=LABEL` tells the guest's init);
+  the page can move this browser's data disk there once (its copy is
+  kept); a volume that holds anything else is refused.
+
+Guest side: `js/core/kwnode/volumes.ts` (mounts), `volume.ts` (the block
+disk, its cache, the data disk), `guest/src/kwvol.c` (`kwbox vol`); the
+kernel's kwblk adds and removes disks at run time, and
+`arch/wasm/kernel/kwnotify.c` is `/proc/kw-notify`. The CLI's `--no-volumes`,
+`--volume NODE:NAME` and `--volume-cache SIZE`, the SDK's `volumes` and
+`dataVolume` options, and the page's Settings (Resource machines, Data
+disk) choose them.
 
 ## Remote execution
 
@@ -322,7 +407,7 @@ drop, signals): a program's NFS access checks in `/kw` are then cached
 from one program to the next, where as root's child each program paid a
 round trip to the server (21 ms from ipseity) for its directory alone.
 
-kwnode refuses to start with `exec = true` unless it runs as root and
+On Linux, kwnode refuses to start with `exec = true` unless it runs as root and
 finds `/usr/bin/bwrap` (`apt install bubblewrap`), the user `kwuser` and
 `/kw`. A program runs what this machine can run (amd64 here);
 through the head, the node is chosen by the program's ELF architecture
@@ -457,6 +542,131 @@ tears: there is no frame boundary to wait for. NVIDIA's Vulkan present to
 Xvfb is slow (the frame's bytes through the X socket): 27 ms a present
 at 1080p (37 fps), 109 ms at 4K (9 fps), whatever the present mode. Audio is not streamed. `openApp()` names its node; through the head, `kwrun kwapp …`
 (or `kwrun --gpu`) goes to a node whose programs see the GPU (The head).
+
+## macOS nodes
+
+kwnode builds and runs on macOS (Apple silicon; `zig build`): a Mac lends
+its cores (on the CPU itself: Executors), memory, services, volumes and its
+command-line programs (`xcodebuild`, `swift`, `xcrun simctl`, Homebrew's)
+as EXEC streams. The system calls go through `src/os.zig` (libSystem's
+there, std.os.linux's on Linux); the EXEC sandbox is
+`src/sandbox_darwin.zig`, the change watcher `src/fsevents.zig`.
+
+A macOS node is the standard user `kwuser` (auto-login), and kwnode a
+LaunchAgent in its GUI session, not root: programs reach the window server,
+the keychain and the Mach services (CoreSimulator) that a login session
+gives. `sudo node/macos/install.sh [KWNODE [CONFIG]]` sets it up once: the
+user (`KWUSER_PASSWORD=…` also turns auto-login on; without it, `sudo
+sysadminctl -autologin set -userName kwuser -password …`), `/usr/local/bin/kwnode`,
+`~kwuser/.config/kwnode/kwnode.toml` (new: a random token, `exec = true`,
+the NFS services, the volume `kw=/Users/kwuser/kw:/kw`),
+`~kwuser/Library/LaunchAgents/dev.unkernel.kwnode.plist` (RunAtLoad,
+KeepAlive, Aqua sessions only; its log `~kwuser/Library/Logs/kwnode.log`),
+the shared volumes in `/etc/exports` and nfsd's MOUNT port; run it again
+after changing the volumes. EXEC needs no privacy permission; a shared
+volume under Desktop, Documents or Downloads needs Full Disk Access for
+`/sbin/nfsd`.
+
+What differs from Linux:
+
+- **EXEC**: `exec = true` needs a user other than root and
+  `/usr/bin/sandbox-exec`, nothing else. Programs run as the user kwnode
+  runs as (kwuser; under another user, as on a developer's Mac, kwnode
+  says so at start), each `posix_spawn`ed in a session and process group
+  of its own, with no descriptor of kwnode's and every signal's default
+  action, under `sandbox-exec` with a profile built at start: reads,
+  programs, network and Mach services as the user's; writes only to the
+  home (not `~/Library/LaunchAgents`), the shared volumes' directories,
+  `/private/tmp`, `/private/var/folders` and the terminals. Setuid programs
+  do not run in a sandbox (`sudo`, `su`; `ps` runs outside it). Nested
+  sandboxes fail: `swift build` needs `--disable-sandbox`. No PID or
+  mount namespace: a program sees the machine's processes and files, and
+  what is left of its process group dies with it (not jobs a shell put in
+  other groups, nor daemons). A pty program starts through `kwnode
+  --ctty`, which makes the pty its controlling terminal (shells get job
+  control, `/dev/tty` opens). Signal numbers and exit statuses are
+  translated to Linux's on the wire (SIGUSR1 is 30 here, 10 there).
+  Programs inherit kwnode's raised NOFILE limit.
+- **Directory and environment**: the request's `cwd` under a shared
+  volume's guest path (`/mnt/NODE/NAME`, or its configured path such as
+  `/kw`) is the same place in the volume's directory; anything else (or a
+  missing directory) is the home. The guest's environment, with `HOME`,
+  `USER`, `LOGNAME`, `SHELL` and `TMPDIR` the user's, `PATH` the request's
+  followed by `/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`
+  (those it lacks), and `DEVELOPER_DIR` kwnode's unless the request has one.
+- **Shared volumes**: kwnode cannot write `/etc/exports`; it checks at
+  start that each shared directory is exported and logs the line to add
+  if not (install.sh writes them: one line per file system,
+  `-mapall=kwuser 127.0.0.1`). macOS's nfsd serves NFSv3 only (no v4
+  server), and v3 needs MOUNT besides NFS: install.sh pins mountd to port
+  4049 (`nfs.server.mount.port`, and `nfs.server.mount.require_resv_port
+  = 0`: the relay's port is unprivileged), and the node's services are
+  `["nfs=tcp:127.0.0.1:2049", "port=tcp:127.0.0.1:4049-4049"]`. The guest
+  mounts `-t nfs -o
+  vers=3,proto=tcp,port=2049,mountport=4049,mountproto=tcp,nolock,…` (no
+  portmapper, no lock manager). Changes are watched with FSEvents (file
+  events, 10 ms latency, the same 20 ms batches and records as inotify);
+  fseventsd delivers them, late when it is busy. `df` is the volume's
+  file system (statfs).
+- **Block volumes**: made with e2fsprogs' `mke2fs` if it is installed
+  (`brew install e2fsprogs`; it is not in PATH, kwnode looks in
+  `/opt/homebrew/opt/e2fsprogs/sbin`), else left blank (`unformatted=1` in
+  NAME.meta), for the guest to format; a later start with mke2fs formats a
+  still-blank image. Holes are punched with `F_PUNCHHOLE`, flushes are
+  `F_FULLFSYNC`.
+- **Memory**: `hw.memsize`; available is what is not app memory (but
+  purgeable), wired or compressed. The swap store gives a discarded page's
+  16 KiB host pages back only when whole (guest pages are 4 KiB).
+
+An EXEC of `/usr/bin/true` from the SDK on loopback (M4 Pro under load,
+2026-12-08): 8.1 ms with pipes, 10.5 ms with a pty (the `--ctty` exec);
+`sandbox-exec` alone costs about 7 ms of it.
+
+### Apps and simulators
+
+With `display = "unix:PATH"` (OFFER bit 12) a tab sees the Mac's apps
+and simulators as windows of its own desktop: DISPLAY streams (DISPLAY.md)
+relayed to kwdisplay (`macos/kwdisplay`, Swift), a background app in the
+same GUI session that holds the Screen Recording and Accessibility grants.
+Per tab session it makes a virtual display (CGVirtualDisplay) the tab's
+size and scale, captures it whole with ScreenCaptureKit (only the
+session's apps and the menu bar: other regular apps' windows, which macOS
+may move there, are left out of the pixels and of WINDOWS), encodes it
+with VideoToolbox (HEVC or H.264, real time, no reordering) and sends the
+window rectangles; the page (`web/src/macapps.ts`) shows each window as a
+crop of that one picture, lossless PNG tiles over still regions, and keeps
+the layout the Mac's. Input goes to the owning process (CGEventPostToPid:
+the Mac's cursor stays put), keys as physical positions (the Mac's layout
+decides the character), composed text as text. Apps launch onto the
+session's display; a session outlives its tab by `--grace` (300 s), so a
+reload finds its apps. Simulators come from baguette's server (`baguette
+serve`, started if nothing answers at KWDISPLAY_BAGUETTE_URL; not `baguette
+stream`, which traps at its start in 0.1.77), each a video stream of its
+own with touches, buttons and keys as baguette's input commands. Media go
+over WebTransport when the tab can reach UDP 7444 (`macos/kwwt`: video and
+tiles on a unidirectional stream each, audio as datagrams), else over the
+DISPLAY stream. Not done: the tab's microphone and camera into the Mac
+(they need a CoreAudio HAL plug-in and a camera extension) and file drops.
+`sudo node/macos/install.sh` installs it (after `macos/kwdisplay/build.sh`);
+`node node/macos/kwdisplay/test/client.mjs --sim` tests it on its socket,
+`test/relay.mjs URL` through kwnode.
+
+Measured on an M4 Pro under load (2026-12-08; kwdisplay's own counters,
+capture to record written):
+
+| Display | Codec | Encode (median/p95) | Captured to written | Frames |
+| --- | --- | --- | --- | --- |
+| 1280x800 pt at 1x | H.264 | 3.4 / 8.0 ms | 1.6-5.1 / 12-19 ms | 32-51 fps with TextEdit typing |
+| 1280x800 pt at 2x (2560x1600) | HEVC | 11.0 / 15.1 ms | 12.2 / 25.7 ms | 34 fps |
+| 884x1136 pt at 2x (1768x2272) | HEVC | 10.8 / 14.8 ms | | 39-47 fps |
+
+The page in Chromium on the same Mac, over WebTransport: 1520 frames
+decoded in hardware without an error, TextEdit typed into from the
+browser's keyboard, the iPhone 17 Pro simulator tapped into Settings.
+kwwt alone (`macos/kwwt/README.md`): a 100 KB record 0.7 ms on loopback,
+2.7-3.2 ms over the tailnet. VideoToolbox refuses
+PrioritizeEncodingSpeedOverQuality here, and HEVC at 2x takes 11 ms a
+frame: 120 fps at 2x needs a smaller encode or H.264.
 
 ## The head
 
@@ -757,8 +967,8 @@ time into host prep, node execution, network plus node, and the rest.
 
 ## Executors
 
-`executor = "native"` (the default) runs each remote core on the native
-kwemu, without a JIT. `executor = "wasmtime"` (a kwnode built with
+`executor = "native"` (the default, but on macOS) runs each remote core
+on the native kwemu, without a JIT. `executor = "wasmtime"` (a kwnode built with
 `-Dwasmtime=DIR`, Wasmtime linked statically; OFFER bit 3 instead of bit
 2) runs it on kwemu's wasm build with its JIT (`src/exec_wasm.zig`,
 embedded) in a Wasmtime store of its own. exec.zig keeps the shadow page
@@ -769,6 +979,39 @@ compiled modules only when it is deleted (about 35 KiB each), so after
 bounds-check hardening stays on: several leases share the process.
 Switches for measurements: `KWNODE_JIT=0`, `KWNODE_JIT_EAGER=1`,
 `KWNODE_JIT_RECYCLE=N`, `KWNODE_WASMTIME_OPT=0`.
+
+`executor = "hvf"` (the default on a Mac with Apple silicon; OFFER bit 11)
+runs the guest's user code on the CPU itself, at EL0 of a
+Hypervisor.framework vCPU (`src/exec_hvf.zig`), with RUN and EVENT as
+they are. The process's one VM maps each core's frames at an IPA range of
+their own, and exec.zig builds the core's tables in the architecture's
+format there (4 KiB granule, 48-bit user addresses, TBI0 as Linux has it):
+a writable page is mapped read-only with a software bit until its first
+write, which faults to the core (the D bit's job in kwemu's tables).
+EL1 is kwnode's and holds no state: a stub page mapped through TTBR1
+(the upper half, out of every user address) has the vector table, each
+entry an `hvc` to kwnode with ESR_EL1, FAR_EL1 and ELR_EL1 as the
+exception left them, and the entries kwnode enters user code through
+(CLREX, then ERET; first TLBI VMALLE1 after the tables changed, or TLBI
+VALE1 for the one page a write made writable). A quantum ends with the
+virtual timer, INTERRUPT with hv_vcpus_exit. What kwemu decides, the core
+decides alike: the ID registers, MIDR, MPIDR, CNTFRQ_EL0 and CNTVCT_EL0
+trap and read as kwemu's (`src/a64/branch.zig`: kwemu's features, a
+nominal 1 GHz counter that here counts this core's nanoseconds, which is
+also the EVENT's retired count); WFI and WFE are NOPs; PAC hints are NOPs
+and BTI is off; SVE and SME trap (ILLEGAL); unaligned data is allowed.
+What the CPU decides: an instruction kwemu lacks but the CPU has runs
+(features a program uses are those AT_HWCAP reports, so only a probe that
+catches SIGILL sees the difference), a store-exclusive outside the marked
+granule may succeed (atomictest's s4), and code written in memory runs
+only after the architecture's cache maintenance (DC CVAU, DSB, IC IVAU,
+DSB, ISB: CTR_EL0 is the CPU's, IDC 1 and DIC 0 on an M4); kwnode
+invalidates the instruction cache itself for the pages it installs. The
+binary needs the `com.apple.security.hypervisor` entitlement: `zig build`
+signs it (ad hoc, `node/macos/kwnode.entitlements`); without it kwnode
+names the error and `executor = "native"`. Zig 0.16's compiler-rt
+`__clear_cache` omits the DSB after IC IVAU, so the test guests use their
+own sequence.
 
 ## Measurements
 
@@ -828,8 +1071,8 @@ zero-page readahead took sieve at 40 ms from 10.9 s and 502 round trips to
 0.56 s and 16. A syscall round trip there: 284 us with a thread per RUN,
 14.9 us with the core's executor thread.
 
-Executors, guest MIPS (`node node/bench/executors.mjs`, medians of 3, the
-2-core VM):
+Executors, guest MIPS (an earlier `bench/executors.mjs`, which printed
+MIPS; it prints wall times now; medians of 3, the 2-core VM):
 
 | benchmark | native kwemu | V8 JIT | Wasmtime 51 JIT |
 | --- | ---: | ---: | ---: |
@@ -848,6 +1091,28 @@ fp 197 against 91). Over a link round trips dominate: awk 5M iterations
 at 22 ms took 14.6 s against 17.2 s (8.9 s against 11.0 s in kwemu).
 Cranelift compiles at about 1.2 ms per KiB of module (V8: 30-50 us);
 Spectre bounds-check hardening off would give +18-49%.
+
+The hvf executor against kwemu, wall ms with each harness's start (5-8
+ms), medians of 3 (`node node/bench/executors.mjs`, M4 Pro, 2026-12-08;
+every output the same):
+
+| benchmark | native kwemu | V8 JIT | kwnode native | kwnode hvf |
+| --- | ---: | ---: | ---: | ---: |
+| sieve+fib | 109 | 52 | 113 | 22 |
+| mem | 74 | 32 | 110 | 61 |
+| fib | 36 | 15 | 40 | 8 |
+| fp | 438 | 199 | 435 | 15 |
+| sha | 203 | 51 | 205 | 20 |
+| interp | 318 | 61 | 308 | 12 |
+
+Compute runs 26-29x the kwnode native executor once the start is paid
+(fp, interp); mem is page installs over loopback (round trips), not
+instructions. In a booted Debian guest (`bench/remote.sh` on loopback,
+one core, 2026-12-08), the awk loop took 27 ms on an hvf core, 276-282 ms
+on a native one and 173 ms on the tab's own CPU; 2000 one-byte dd copies
+(4000 syscalls) took 136-160 ms on both executors (16 ms locally): a
+syscall is a round trip to the tab's kernel whatever runs the user code;
+the pipeline check was 20 of 20 on each.
 
 The node's own costs (2026-12-06, ipseity: 8 x86-64 cores, shared with
 other work, loopback, `bench/frames.mjs --pid`, raw TCP): a RUN/EVENT

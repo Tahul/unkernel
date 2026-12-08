@@ -223,8 +223,22 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwnode_wasmtime", .module = kwnode_wt } },
     });
     kwnode_mod.linkLibrary(lib_native);
+    const darwin = native.result.os.tag == .macos;
+    // macOS: Hypervisor.framework for the hvf executor, which needs the
+    // binary signed with its entitlement (ad hoc is enough on one's own Mac).
+    const kwnode_entitlements = b.path("node/macos/kwnode.entitlements");
+    if (darwin) kwnode_mod.linkFramework("Hypervisor", .{});
     const kwnode = b.addExecutable(.{ .name = "kwnode", .root_module = kwnode_mod });
-    b.installArtifact(kwnode);
+    const kwnode_install = b.addInstallArtifact(kwnode, .{});
+    b.getInstallStep().dependOn(&kwnode_install.step);
+    if (darwin) {
+        const sign = b.addSystemCommand(&.{ "codesign", "-s", "-", "-f", "--entitlements" });
+        sign.addFileArg(kwnode_entitlements);
+        sign.addArg(b.getInstallPath(.bin, "kwnode"));
+        sign.step.dependOn(&kwnode_install.step);
+        sign.has_side_effects = true;
+        b.getInstallStep().dependOn(&sign.step);
+    }
     // With safety checks: the fuzz tests look for out-of-bounds accesses.
     const kwnode_unit_mod = b.createModule(.{
         .root_source_file = b.path("node/src/main.zig"),
@@ -233,6 +247,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwnode_wasmtime", .module = kwnode_wt } },
     });
     kwnode_unit_mod.linkLibrary(lib_native);
+    if (darwin) kwnode_unit_mod.linkFramework("Hypervisor", .{});
     const kwnode_unit = b.addTest(.{ .name = "kwnode-unit", .root_module = kwnode_unit_mod });
     const kwnode_e2e = b.addSystemCommand(&.{ "node", "--test" });
     kwnode_e2e.addFileArg(b.path("test/kwnode.test.ts"));
@@ -240,7 +255,15 @@ pub fn build(b: *std.Build) void {
     kwnode_e2e.step.dependOn(b.getInstallStep());
     kwnode_e2e.has_side_effects = true;
     const kwnode_test = b.step("kwnode-test", "Run kwnode's unit tests and test/kwnode.test.ts (a loopback node, the harness on remote cores)");
-    kwnode_test.dependOn(&b.addRunArtifact(kwnode_unit).step);
+    if (darwin) {
+        // A signed copy (the hvf tests make a VM).
+        const run_signed = b.addSystemCommand(&.{ "sh", "-c", "cp \"$0\" \"$1\" && codesign -s - -f --entitlements \"$2\" \"$1\" && \"$1\"" });
+        run_signed.addArtifactArg(kwnode_unit);
+        _ = run_signed.addOutputFileArg("kwnode-unit");
+        run_signed.addFileArg(kwnode_entitlements);
+        run_signed.has_side_effects = true;
+        kwnode_test.dependOn(&run_signed.step);
+    } else kwnode_test.dependOn(&b.addRunArtifact(kwnode_unit).step);
     kwnode_test.dependOn(&kwnode_e2e.step);
     // kwemu's JIT harness on Wasmtime (node/bench/executors.mjs).
     if (wasmtime_dir) |wt| {

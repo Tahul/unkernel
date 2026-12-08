@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const proto = @import("proto.zig");
+const os = @import("os.zig");
 const max_frame = proto.max_frame;
 
 /// KWNODE_NET="rtt=40ms,jitter=5ms,bw=50mbit": each side delivers what it
@@ -297,23 +298,36 @@ fn readWsMessage(in: *std.Io.Reader, msg: *?[]u8, conn: ?*Conn) ![]const u8 {
 /// Small round trips matter more than packet counts here.
 pub fn setNoDelay(fd: std.posix.socket_t) void {
     const one: c_int = 1;
-    _ = std.os.linux.setsockopt(fd, std.os.linux.IPPROTO.TCP, std.os.linux.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
+    // TCP_NODELAY is 1 on both.
+    _ = os.setsockopt(fd, os.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
 }
 
 /// A peer that vanished (no FIN: a sleeping laptop, a lost route) ends its
 /// connection within about 25 s rather than never.
 pub fn setKeepalive(fd: std.posix.socket_t) void {
-    const linux = std.os.linux;
-    const opts = [_][3]u32{
-        .{ linux.SOL.SOCKET, linux.SO.KEEPALIVE, 1 },
-        .{ linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, 10 },
-        .{ linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, 5 },
-        .{ linux.IPPROTO.TCP, linux.TCP.KEEPCNT, 3 },
-        .{ linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, 25_000 },
+    const opts = if (os.is_linux) blk: {
+        const linux = std.os.linux;
+        break :blk [_][3]u32{
+            .{ linux.SOL.SOCKET, linux.SO.KEEPALIVE, 1 },
+            .{ linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, 10 },
+            .{ linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, 5 },
+            .{ linux.IPPROTO.TCP, linux.TCP.KEEPCNT, 3 },
+            .{ linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT, 25_000 },
+        };
+    } else blk: {
+        // No TCP_USER_TIMEOUT: unacknowledged data drops the connection after 25 s instead.
+        const darwin = @import("os_darwin.zig");
+        break :blk [_][3]u32{
+            .{ os.SOL.SOCKET, os.SO.KEEPALIVE, 1 },
+            .{ os.IPPROTO.TCP, darwin.TCP_KEEPALIVE, 10 },
+            .{ os.IPPROTO.TCP, darwin.TCP_KEEPINTVL, 5 },
+            .{ os.IPPROTO.TCP, darwin.TCP_KEEPCNT, 3 },
+            .{ os.IPPROTO.TCP, darwin.TCP_RXT_CONNDROPTIME, 25 },
+        };
     };
     for (opts) |o| {
         const v: c_int = @intCast(o[2]);
-        _ = linux.setsockopt(fd, @intCast(o[0]), o[1], std.mem.asBytes(&v), @sizeOf(c_int));
+        _ = os.setsockopt(fd, @intCast(o[0]), o[1], std.mem.asBytes(&v), @sizeOf(c_int));
     }
 }
 

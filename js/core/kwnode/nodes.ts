@@ -4,8 +4,8 @@
 // connected (or the connection that leased its cores, cores.ts), its GPU
 // leased and served (gpu.ts, frames.ts), the first one's nvidia-smi as the
 // guest's, /kw, the node addresses and the kw network in the guest's
-// network (network.ts), and the guest's kwrun, kwtop and kwapp commands
-// (commands/); with a head, kwrun through it (head.ts). On the thread that
+// network (network.ts), the macOS nodes' apps (display.ts), and the guest's
+// kwrun, kwtop, kwapp and kwmac commands (commands/); with a head, kwrun through it (head.ts). On the thread that
 // called createKernel (the page's, in worker mode too): the kernel's
 // worker sees only vsock packets and NetStack messages (net-services.ts).
 // At the guest's exit every connection closes, and the leases with them.
@@ -16,6 +16,7 @@ import { KwNode } from "../kwnode.ts";
 import type { Vsock } from "../vsock.ts";
 import type { AppOpener } from "./app.ts";
 import { kwappCommand } from "./commands/kwapp.ts";
+import { kwmacCommand } from "./commands/kwmac.ts";
 import { kwrunHeadCommand } from "./commands/kwrun-head.ts";
 import { kwrunCommand } from "./commands/kwrun.ts";
 import { kwtopCommand } from "./commands/kwtop.ts";
@@ -23,10 +24,12 @@ import { nvidiaSmi } from "./commands/smi.ts";
 import type { RemoteCores } from "./cores.ts";
 import { RemoteFrames } from "./frames.ts";
 import { serveRemoteGpu } from "./gpu.ts";
+import { nodeDisplay, type NodeDisplay, type NodeDisplayOpener } from "./display.ts";
 import { nodeRtts, type HeadLink } from "./head.ts";
 import { mountKw, nameNodes, NODE_ADDRESS_FIRST, serveKwNetwork, serveNode, type NamedNode } from "./network.ts";
 import { nodeReport, type KwNodeReport } from "./report.ts";
 import { ServiceNode } from "./service.ts";
+import { attachVolumes, NotifyRelay, type VolumesOptions } from "./volumes.ts";
 
 /**
  * A kwnode for createKernel's `nodes`: its URL, or the URL, how many of its
@@ -40,7 +43,7 @@ export type NodeSpec = string | { url: string; cores?: number; gpu?: boolean };
 export const nodeUrl = (n: NodeSpec): string => (typeof n === "string" ? n : n.url);
 
 /** What startNodes uses of the guest: its host commands, its network's services and kwtty (the instance). */
-export type NodeGuest = Pick<KernelInstance, "addCommand" | "serveNet" | "exec" | "spawn">;
+export type NodeGuest = Pick<KernelInstance, "addCommand" | "serveNet" | "exec" | "spawn" | "attachVolume">;
 
 /**
  * createKernel's `nodes`: connects to each, leases its GPU and serves the
@@ -50,17 +53,20 @@ export type NodeGuest = Pick<KernelInstance, "addCommand" | "serveNet" | "exec" 
  * on the nodes that offer exec (with `head`, through the head instead),
  * `kwapp` on those that offer exec with the GPU (shown by `onApp`; the
  * stream goes to the node directly, with a head too: the head's ring and
- * round trip are no place for video), and each node's other services at an
- * address of its own (Docker).
+ * round trip are no place for video), each node's other services at an
+ * address of its own (Docker), and each macOS node that shows apps handed
+ * to `onNodeDisplay` (display.ts), with `kwmac` on them.
  */
 function startNodes(specs: readonly NodeSpec[], vsock: Vsock | undefined, local: { vk: boolean; gl: boolean }, log: (msg: string) => void, connected: readonly RemoteCores[],
-	guest: NodeGuest, head?: HeadLink, onApp?: AppOpener): { close(): void; ready: Promise<KwNode[]>; frames?: RemoteFrames } {
+	guest: NodeGuest, head?: HeadLink, onApp?: AppOpener, volumes?: VolumesOptions | false, onNodeDisplay?: NodeDisplayOpener): { close(): void; ready: Promise<KwNode[]>; frames?: RemoteFrames } {
 	const nodes: KwNode[] = [];
 	const served: { close(): void }[] = [];
 	let closed = false;
 	let smi = false, kw = false, kwNet = false, kwrun = false, kwapp = false;
+	const displays: NodeDisplay[] = [];
 	const named: NamedNode[] = [];
 	const serviceNodes: ServiceNode[] = [];
+	let notify: NotifyRelay | undefined;
 	const addCommand = (name: string, handler: HostCommand, what?: string) => guest.addCommand(name, handler).then(
 		() => what && log(`[host] ${name}: ${what}`),
 		(e: unknown) => log(`[host] ${name}: ${(e as Error).message}`));
@@ -100,7 +106,9 @@ function startNodes(specs: readonly NodeSpec[], vsock: Vsock | undefined, local:
 		const smiHere = gpu && o.gpuSmi && !smi;
 		const servicesHere = o.services;
 		const execHere = o.exec;
-		if (!vsock || (!vk && !gl && !smiHere && !servicesHere && !execHere)) return;
+		const volumesHere = o.volumes && volumes !== false && !!volumes;
+		const displayHere = o.display;
+		if (!vsock || (!vk && !gl && !smiHere && !servicesHere && !execHere && !volumesHere && !displayHere)) return;
 		// Streams need a lease.
 		if (!node.lease_) await node.lease({ cores: 0 });
 		if (closed) return;
@@ -111,12 +119,26 @@ function startNodes(specs: readonly NodeSpec[], vsock: Vsock | undefined, local:
 		// Services and renderers through a link that connects again when the node is lost.
 		const sn = servicesHere || vk || gl ? new ServiceNode(node, url, log) : undefined;
 		if (sn) serviceNodes.push(sn);
+		let address: string | undefined;
 		if (sn && servicesHere) {
-			if (!kw) kw = await mountKw(sn, guest, log);
-			if (closed) return;
 			const n = serveNode(sn, guest, `10.0.2.${NODE_ADDRESS_FIRST + named.length}`);
-			if (n) named.push(n);
+			if (n) {
+				named.push(n);
+				address = n.address;
+			}
 			if (!kwNet) kwNet = serveKwNetwork(sn, guest, log);
+		}
+		if (volumesHere && volumes) {
+			notify ??= new NotifyRelay(vsock, guest, log);
+			// A volume mounted at /kw is the shared tree: no other node's is mounted there.
+			const mounted = await attachVolumes(node, sn, url, guest, address, notify, volumes, log, () => closed);
+			if (mounted.includes("/kw")) kw = true;
+			if (closed) return;
+		}
+		// A node with volumes says where its tree goes (a volume at /kw); one from before them, its whole NFS export.
+		if (sn && servicesHere && !kw && !o.volumes) {
+			kw = await mountKw(sn, guest, log);
+			if (closed) return;
 		}
 		if (execHere && !kwrun) {
 			kwrun = true;
@@ -125,6 +147,16 @@ function startNodes(specs: readonly NodeSpec[], vsock: Vsock | undefined, local:
 		if (execHere && o.execGpu && !kwapp) {
 			kwapp = true;
 			addCommand("kwapp", kwappCommand(nodes, onApp), `programs run on kwnode ${o.name}'s GPU${onApp ? ", their screens in windows" : " (nothing here shows their windows)"}`);
+		}
+		if (displayHere) {
+			const d = nodeDisplay(node, url);
+			displays.push(d);
+			if (displays.length === 1) addCommand("kwmac", kwmacCommand(displays), `kwnode ${o.name}'s macOS apps and simulators${onNodeDisplay ? ", in windows" : " (nothing here shows them)"}`);
+			try {
+				onNodeDisplay?.(d);
+			} catch (e) {
+				log(`[host] kwnode ${o.name}: its apps: ${(e as Error).message}`);
+			}
 		}
 		if (vk && o.gpuFrames) frames?.attach(node);
 		if (sn && (vk || gl)) served.push(serveRemoteGpu(vsock, sn, { vk, gl, log }));
@@ -146,7 +178,9 @@ function startNodes(specs: readonly NodeSpec[], vsock: Vsock | undefined, local:
 			frames?.close();
 			for (const s of served) s.close();
 			for (const s of serviceNodes) s.close();
+			for (const d of displays) d.session?.close();
 			for (const n of nodes) n.close();
+			notify?.close();
 		},
 	};
 }
@@ -170,8 +204,8 @@ export function describeNode(node: KwNode, rttMs: number): string {
  * gives.
  */
 export function attachNodes(vm: KernelHandle & NodeGuest, specs: readonly NodeSpec[], vsock: Vsock | undefined, local: { vk: boolean; gl: boolean },
-	log: (msg: string) => void, remotes: readonly RemoteCores[], keepStats: boolean, head?: HeadLink, onApp?: AppOpener): void {
-	const nodes = startNodes(specs, vsock, local, log, remotes, vm, head, onApp);
+	log: (msg: string) => void, remotes: readonly RemoteCores[], keepStats: boolean, head?: HeadLink, onApp?: AppOpener, volumes?: VolumesOptions | false, onNodeDisplay?: NodeDisplayOpener): void {
+	const nodes = startNodes(specs, vsock, local, log, remotes, vm, head, onApp, volumes, onNodeDisplay);
 	let last: Promise<KwNodeReport> | undefined;
 	const report = async () => nodeReport(await nodes.ready, vm.stats(), nodes.frames);
 	Object.assign(vm, { nodeStats: () => last ?? report(), ...(nodes.frames ? { nodeFrames: nodes.frames } : {}) });

@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// WINDOWS: every window on a session's display, front to back, in points
+// from the display's top-left corner (DISPLAY.md). The window server's list
+// (CGWindowListCopyWindowInfo) is polled: every 100 ms when quiet, at the
+// display's rate for a second after anything stirs (an AX notification of
+// the session's apps, input, a captured frame). The kind of a layer-0 window
+// comes from its AX role (sheet, popover, dialog), looked up once per window.
+// Runs on the session's queue.
+import AppKit
+
+struct WindowInfo: Equatable {
+    var id: CGWindowID
+    var pid: pid_t
+    var app: String
+    var bundle: String
+    var title: String
+    var frame: CGRect // global points
+    var layer: Int
+    var kind: String
+    var parent: CGWindowID?
+    var focused: Bool
+    var minimized: Bool
+}
+
+final class WindowTracker {
+    private let queue: DispatchQueue
+    private let bounds: () -> CGRect
+    private let fps: () -> Int
+    private var timer: DispatchSourceTimer?
+    private var fastUntil = 0.0
+    private var fast = false
+    private var kinds: [CGWindowID: (kind: String, parent: CGWindowID?)] = [:]
+    private var axSeen: [pid_t: Double] = [:]
+    private var elements: [CGWindowID: AXUIElement] = [:]
+    private var lastJSON = Data()
+    private var bundles: [pid_t: String] = [:]
+    /// Front to back; minimized ones last. On the session's queue.
+    private(set) var list: [WindowInfo] = [] {
+        didSet { snapLock.lock(); snap = list; snapLock.unlock() }
+    }
+    private var snap: [WindowInfo] = []
+    private let snapLock = NSLock()
+    /// `list`, from any thread.
+    var snapshot: [WindowInfo] { snapLock.lock(); defer { snapLock.unlock() }; return snap }
+    /// The session's apps: their minimized windows stay listed.
+    var sessionPids: () -> Set<pid_t> = { [] }
+    /// Per pid: a regular app (windows of its own), asked once.
+    private var regular: [pid_t: Bool] = [:]
+    var onChange: ((Data) -> Void)?
+
+    init(queue: DispatchQueue, bounds: @escaping () -> CGRect, fps: @escaping () -> Int) {
+        self.queue = queue; self.bounds = bounds; self.fps = fps
+    }
+
+    func start() {
+        queue.async { [self] in schedule(fast: true); poll() }
+    }
+
+    func stop() { queue.async { [self] in timer?.cancel(); timer = nil } }
+
+    /// Something may have changed: poll now and fast for a second.
+    func stir() {
+        queue.async { [self] in
+            fastUntil = monoMs() + 1000
+            if !fast { schedule(fast: true) }
+            poll()
+        }
+    }
+
+    /// The next WINDOWS goes out even if unchanged (a resumed stream).
+    func resend() { queue.async { [self] in lastJSON = Data(); poll() } }
+
+    func element(_ id: CGWindowID) -> AXUIElement? {
+        if let e = elements[id] { return e }
+        guard let w = list.first(where: { $0.id == id }) else { return nil }
+        refreshAX(w.pid)
+        return elements[id]
+    }
+
+    private func schedule(fast f: Bool) {
+        fast = f
+        timer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        let ms = f ? max(8, 1000 / max(1, min(fps(), 120))) : 100
+        t.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms), leeway: .milliseconds(2))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.poll()
+            if self.fast && monoMs() > self.fastUntil { self.schedule(fast: false) }
+        }
+        t.resume()
+        timer = t
+    }
+
+    private func refreshAX(_ pid: pid_t) {
+        axSeen[pid] = monoMs()
+        for w in AX.windows(pid) {
+            elements[w.id] = w.element
+            let kind: String
+            switch (w.role, w.subrole) {
+            case ("AXSheet", _): kind = "sheet"
+            case ("AXPopover", _): kind = "popover"
+            case (_, "AXSystemDialog"): kind = "modal"
+            case (_, "AXDialog"): kind = w.modal ? "modal" : "panel"
+            case (_, "AXFloatingWindow"): kind = "panel"
+            default: kind = "normal"
+            }
+            kinds[w.id] = (kind, w.parent)
+        }
+    }
+
+    private func poll() {
+        let b = bounds()
+        guard b.width > 0, let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let mine = sessionPids()
+        var out: [WindowInfo] = []
+        var seen = Set<CGWindowID>()
+        for d in raw {
+            guard let id = d[kCGWindowNumber as String] as? CGWindowID,
+                  let layer = d[kCGWindowLayer as String] as? Int,
+                  let bd = d[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: bd),
+                  let pid = d[kCGWindowOwnerPID as String] as? pid_t else { continue }
+            let alpha = d[kCGWindowAlpha as String] as? Double ?? 1
+            guard alpha > 0, f.width > 1, f.height > 1, layer >= 0, layer < 1000 else { continue } // above: the screen-recording indicator, the screen saver
+            // A window belongs to the display its centre is on.
+            guard b.contains(CGPoint(x: f.midX, y: f.midY)) else { continue }
+            // Another regular app's window (macOS may put the Mac's on this
+            // display): not the session's to show (Screen leaves its pixels out).
+            if !mine.contains(pid) {
+                if regular[pid] == nil { regular[pid] = NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular }
+                if regular[pid]! { continue }
+            }
+            let owner = d[kCGWindowOwnerName as String] as? String ?? ""
+            var kind: String
+            var parent: CGWindowID?
+            switch layer {
+            case 0:
+                if kinds[id] == nil, monoMs() - (axSeen[pid] ?? 0) > 250 { refreshAX(pid) }
+                kind = kinds[id]?.kind ?? "normal"
+                parent = kinds[id]?.parent
+            case 3, 19, 102: kind = "panel"
+            case 8: kind = "modal"
+            case 20: continue // the Dock
+            case 24, 25: kind = "menubar"
+            case 101: kind = "menu"
+            case 200: kind = "tooltip"
+            default: kind = layer > 0 && layer < 24 ? "panel" : "tooltip"
+            }
+            if bundles[pid] == nil { bundles[pid] = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "" }
+            seen.insert(id)
+            out.append(WindowInfo(id: id, pid: pid, app: owner, bundle: bundles[pid] ?? "", title: d[kCGWindowName as String] as? String ?? "",
+                                  frame: f, layer: layer, kind: kind, parent: parent, focused: false, minimized: false))
+        }
+        // Menus, tooltips and popovers without an AX parent: the nearest window of their app behind them.
+        for i in out.indices where out[i].parent == nil && ["menu", "tooltip", "popover", "sheet"].contains(out[i].kind) {
+            out[i].parent = out[(i + 1)...].first { $0.pid == out[i].pid && ["normal", "panel", "modal"].contains($0.kind) }?.id
+        }
+        if let front, let fid = AX.focusedWindow(front), let i = out.firstIndex(where: { $0.id == fid }) { out[i].focused = true }
+        // The session's minimized windows: gone from the screen, still the app's.
+        let pids = sessionPids()
+        for w in list where !seen.contains(w.id) && pids.contains(w.pid) {
+            if let e = elements[w.id], let m: Bool = AX.attr(e, kAXMinimizedAttribute), m {
+                var x = w; x.minimized = true; x.focused = false
+                out.append(x)
+            } else {
+                kinds.removeValue(forKey: w.id); elements.removeValue(forKey: w.id)
+            }
+        }
+        list = out
+        let j = json(out.map { w -> [String: Any] in
+            var o: [String: Any] = ["id": w.id, "pid": w.pid, "app": w.app, "bundle": w.bundle, "title": w.title,
+                                    "x": w.frame.minX - b.minX, "y": w.frame.minY - b.minY, "w": w.frame.width, "h": w.frame.height,
+                                    "kind": w.kind, "focused": w.focused, "minimized": w.minimized]
+            if let p = w.parent { o["parent"] = p }
+            return o
+        })
+        if j != lastJSON {
+            lastJSON = j
+            onChange?(j)
+        }
+    }
+}

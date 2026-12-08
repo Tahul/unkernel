@@ -14,9 +14,12 @@
 import { SERVICES_ADDRESS } from "../net.ts";
 import type { NodeGuest } from "./nodes.ts";
 import { serviceConnection, type ServiceNode } from "./service.ts";
+import { nfs3 } from "./volumes.ts";
 
 /** NFS's port, at SERVICES_ADDRESS in the guest. */
 const NFS_PORT = 2049;
+/** NFSv3's MOUNT on a macOS node (its "port:4049" service; volumes.ts nfs3()). */
+const MOUNT_PORT = 4049;
 /**
  * Mounts /kw once the guest's network can reach SERVICES_ADDRESS (its DHCP
  * may come after kwtty). lookupcache=positive: a file another machine made
@@ -24,12 +27,14 @@ const NFS_PORT = 2049;
  * attribute cache expires. soft,timeo=100,retrans=3: while its node is
  * lost, an operation on /kw fails (EIO) after about 30 s instead of hanging
  * forever, and the mount works again once the node is back (service.ts
- * connects again).
+ * connects again). A node that serves NFSv3 only (macOS) gets a v3 mount
+ * of its export "/kw".
  */
-const MOUNT_KW = `grep -qw nfs4 /proc/filesystems || { echo "the kernel has no NFSv4 client"; exit 3; }
+const MOUNT_KW = `grep -qw nfs /proc/filesystems || grep -qw nfs4 /proc/filesystems || { echo "the kernel has no NFS client"; exit 3; }
 mkdir -p /kw || exit
 for i in $(seq 60); do ip route get ${SERVICES_ADDRESS} >/dev/null 2>&1 && break; sleep 1; done
-mount -t nfs4 -o vers=4.2,soft,timeo=100,retrans=3,lookupcache=positive,addr=${SERVICES_ADDRESS} ${SERVICES_ADDRESS}:/ /kw`;
+mount -t nfs4 -o vers=4.2,soft,timeo=100,retrans=3,lookupcache=positive,addr=${SERVICES_ADDRESS} ${SERVICES_ADDRESS}:/ /kw 2>/dev/null ||
+${nfs3(SERVICES_ADDRESS, `${SERVICES_ADDRESS}:/kw`, "/kw", ",lookupcache=positive")}`;
 
 /**
  * /kw in the guest: `node`'s "nfs" service, if it has one (false: the next
@@ -48,6 +53,7 @@ export async function mountKw(node: ServiceNode, guest: NodeGuest, log: (msg: st
 		log(`[host] kwnode ${name}: no /kw: the guest has no network`);
 		return true;
 	}
+	guest.serveNet(MOUNT_PORT, (ev) => serviceConnection(node, `port:${MOUNT_PORT}`, ev));
 	void mountNfs(guest, name, log);
 	return true;
 }
@@ -55,7 +61,7 @@ export async function mountKw(node: ServiceNode, guest: NodeGuest, log: (msg: st
 async function mountNfs(guest: NodeGuest, name: string, log: (msg: string) => void): Promise<void> {
 	try {
 		const r = await guest.exec("sh", ["-c", MOUNT_KW], { user: "root" });
-		log(r.exitCode === 0 ? `[host] /kw: kwnode ${name}'s, over NFSv4.2 at ${SERVICES_ADDRESS}`
+		log(r.exitCode === 0 ? `[host] /kw: kwnode ${name}'s, over NFS at ${SERVICES_ADDRESS}`
 			: `[host] kwnode ${name}: no /kw: ${String(r.stderr).trim() || String(r.stdout).trim() || `exit ${r.exitCode}`}`);
 	} catch (e) {
 		log(`[host] kwnode ${name}: no /kw: ${(e as Error).message}`);
@@ -92,9 +98,9 @@ export interface NamedNode {
 	service: ServiceNode;
 }
 
-/** Serves `node`'s services at `address` in the guest's network: port 2375 its "docker", any other its "port:PORT". */
+/** Serves `node`'s services at `address` in the guest's network: port 2375 its "docker", 2049 its "nfs" (its shared volumes), any other its "port:PORT". */
 export function serveNode(node: ServiceNode, guest: NodeGuest, address: string): NamedNode | undefined {
-	if (!guest.serveNet(0, (ev, port) => serviceConnection(node, port === DOCKER_PORT ? "docker" : `port:${port}`, ev), address)) return undefined;
+	if (!guest.serveNet(0, (ev, port) => serviceConnection(node, port === DOCKER_PORT ? "docker" : port === NFS_PORT ? "nfs" : `port:${port}`, ev), address)) return undefined;
 	return { name: node.name, address, docker: hasService(node, "docker"), service: node };
 }
 

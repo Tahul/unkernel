@@ -13,6 +13,8 @@
 // The platform starts the worker (Platform.spawnWorker: node/worker.ts,
 // web/worker.ts).
 
+import { KwNodeError } from "./kwnode.ts";
+import type { VolumeAttachSpec } from "./kwnode/volume.ts";
 import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
 import type { TailscaleClient } from "./tailscale/client.ts";
 import { SERVICES_ADDRESS, type NetService } from "./net.ts";
@@ -472,7 +474,7 @@ export class WorkerKernel implements KernelHandle {
 			const op = this.#diskOps.get(m.id);
 			this.#diskOps.delete(m.id);
 			if (m.ok) op?.resolve(m.value);
-			else op?.reject(new Error(m.error));
+			else op?.reject(m.code !== undefined ? new KwNodeError(m.error, m.code) : new Error(m.error));
 			break;
 		}
 		case "synced":
@@ -1228,6 +1230,24 @@ export class WorkerKernel implements KernelHandle {
 		await this.#diskOp(index, "detach");
 	}
 
+	attachVolume(spec: VolumeAttachSpec): Promise<number> {
+		if (this.#result) return Promise.reject(new Error(`the kernel has exited (${this.#result.reason})`));
+		const id = this.#nextSync++;
+		return new Promise<unknown>((resolve, reject) => {
+			this.#diskOps.set(id, { resolve, reject });
+			this.#endpoint.post({ t: "volume", id, op: "attach", spec });
+		}) as Promise<number>;
+	}
+
+	async detachVolume(index: number): Promise<void> {
+		if (this.#result) throw new Error(`the kernel has exited (${this.#result.reason})`);
+		const id = this.#nextSync++;
+		await new Promise<unknown>((resolve, reject) => {
+			this.#diskOps.set(id, { resolve, reject });
+			this.#endpoint.post({ t: "volume", id, op: "detach", index });
+		});
+	}
+
 	/** Disk `index`'s current content as a kwsparse image in parts (CowDisk or OpfsDisk exportParts(); gzipBlob() compresses them). */
 	exportDisk(index: number): Promise<{ size: number; blocks: number; parts: BlobPart[] }> {
 		return this.#diskOp(index, "export") as Promise<{ size: number; blocks: number; parts: BlobPart[] }>;
@@ -1344,6 +1364,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			aslr: opts.aslr,
 			cpus: opts.cpus,
 			remoteLeases: opts.remoteLeases,
+			dataVolume: opts.dataVolume,
 			consoleSize: opts.consoleSize,
 			statsIntervalMs: STATS_INTERVAL_MS,
 			compileMs,

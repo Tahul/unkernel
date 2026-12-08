@@ -62,6 +62,11 @@ export class ServiceNode {
 		return (await this.#live()).openStream("service", name);
 	}
 
+	/** Shared volume `name`'s changes (a WATCH stream), likewise. */
+	async watch(name: string): Promise<KwNodeStream> {
+		return (await this.#live()).openStream("watch", name);
+	}
+
 	/** A stream to the node's Vulkan or vtest renderer, likewise. */
 	async gpu(kind: "vk" | "gl"): Promise<KwNodeStream> {
 		return (await this.#live()).openStream(kind);

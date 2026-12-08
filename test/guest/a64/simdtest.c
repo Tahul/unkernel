@@ -28,6 +28,22 @@
 #include <string.h>
 #include <sys/mman.h>
 
+/*
+ * Makes code just written at [b, e) visible to instruction fetch, the
+ * architecture's sequence (DC CVAU, DSB ISH, IC IVAU, DSB ISH, ISB). Not
+ * __builtin___clear_cache: Zig 0.16's compiler-rt omits the DSB after IC
+ * IVAU, and real cores (a kwnode's on Hypervisor.framework) then run the
+ * stale word.
+ */
+static void sync_code(void *b, void *e) {
+    for (uintptr_t a = (uintptr_t)b & ~(uintptr_t)63; a < (uintptr_t)e; a += 64)
+        __asm__ volatile("dc cvau, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uintptr_t a = (uintptr_t)b & ~(uintptr_t)63; a < (uintptr_t)e; a += 64)
+        __asm__ volatile("ic ivau, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
+
 typedef uint64_t u64;
 typedef uint32_t u32;
 
@@ -74,7 +90,7 @@ static void setup(void) {
 }
 static void patch(u32 w) {
     *slot = w;
-    __builtin___clear_cache((char *)slot, (char *)(slot + 1));
+    sync_code((char *)slot, (char *)(slot + 1));
 }
 static void run(struct st *s) { ((void (*)(struct st *))code)(s); }
 

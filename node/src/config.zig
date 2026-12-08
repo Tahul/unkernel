@@ -6,6 +6,7 @@
 //! start; `findService` from any thread (it reads only).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Config = struct {
     /// Remote cores offered (worker threads).
@@ -26,6 +27,9 @@ pub const Config = struct {
     /// Encoded external presents (test/vk/relay.mjs --frames-port), "tcp:HOST:PORT"
     /// or "unix:PATH"; empty: none (Vulkan frames are read back).
     gpu_frames: []const u8 = "",
+    /// kwdisplay's socket (node/DISPLAY.md: macOS apps and simulators),
+    /// "unix:PATH" or "tcp:HOST:PORT"; empty: none.
+    display: []const u8 = "",
     listen: []const u8 = "0.0.0.0:7443",
     /// The secret every client presents in its hello; empty refuses all.
     token: []const u8 = "",
@@ -36,12 +40,55 @@ pub const Config = struct {
     /// Reserved for a reconnect window (seconds): parsed, not used yet.
     grace: u32 = 30,
     /// What runs the remote cores' user code (node/README.md, Executors).
-    executor: Executor = .native,
+    /// Hypervisor.framework on a Mac with Apple Silicon, else kwemu.
+    executor: Executor = if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) .hvf else .native,
     /// Local TCP (or unix) services a guest may reach by name (SERVICE streams).
     services: []const Service = &.{},
     /// Run programs for guests (EXEC streams; node/README.md, Remote execution).
     exec: bool = false,
+    /// Storage guests mount (node/README.md, Volumes).
+    volumes: []const Volume = &.{},
 };
+
+/// `NAME=DIR[:SIZE][:/GUEST/PATH][:block]` in `volumes`: a shared volume is
+/// the directory DIR itself (SIZE unused); a block volume is the image
+/// DIR/NAME.img of SIZE (required).
+pub const Volume = struct {
+    name: []const u8,
+    dir: []const u8,
+    size: u64 = 0,
+    /// Where guests mount it; empty: /mnt/NODE/NAME.
+    path: []const u8 = "",
+    block: bool = false,
+};
+
+/// A volume entry, or null if it is malformed.
+pub fn parseVolume(item: []const u8) ?Volume {
+    const eq = std.mem.indexOfScalar(u8, item, '=') orelse return null;
+    var v: Volume = .{ .name = item[0..eq], .dir = "" };
+    if (v.name.len == 0 or v.name.len > 64) return null;
+    for (v.name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) return null;
+    var it = std.mem.splitScalar(u8, item[eq + 1 ..], ':');
+    v.dir = it.next() orelse return null;
+    if (v.dir.len < 2 or v.dir[0] != '/') return null;
+    var have_size = false;
+    while (it.next()) |f| {
+        if (std.mem.eql(u8, f, "block")) {
+            v.block = true;
+        } else if (std.mem.eql(u8, f, "shared")) {
+            v.block = false;
+        } else if (f.len != 0 and f[0] == '/') {
+            if (v.path.len != 0) return null;
+            v.path = f;
+        } else {
+            var d: Diag = .{};
+            v.size = size(f, &d) catch return null;
+            have_size = true;
+        }
+    }
+    if (v.block and (!have_size or v.size < 64 << 20)) return null;
+    return v;
+}
 
 /// `name=tcp:HOST:PORT` or `name=unix:PATH` in `services`; `name=tcp:HOST:LO-HI`
 /// is a range of ports, each reached as `name:PORT`, and
@@ -121,7 +168,7 @@ fn portRange(target: []const u8) ?PortRange {
 
 /// `native`: the native kwemu, without a JIT. `wasmtime`: kwemu's wasm build
 /// with its JIT on Wasmtime (a kwnode built with -Dwasmtime).
-pub const Executor = enum { native, wasmtime };
+pub const Executor = enum { native, wasmtime, hvf };
 
 pub const Error = error{ Syntax, UnknownKey, BadValue, OutOfMemory };
 
@@ -163,6 +210,8 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, diag: *Diag) Error!Conf
             c.gpu_smi = try string(arena, val, diag);
         } else if (std.mem.eql(u8, key, "gpu_frames")) {
             c.gpu_frames = try string(arena, val, diag);
+        } else if (std.mem.eql(u8, key, "display")) {
+            c.display = try string(arena, val, diag);
         } else if (std.mem.eql(u8, key, "listen")) {
             c.listen = try string(arena, val, diag);
         } else if (std.mem.eql(u8, key, "token")) {
@@ -173,7 +222,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, diag: *Diag) Error!Conf
             c.grace = @intCast(@min(try int(val, diag), 3600));
         } else if (std.mem.eql(u8, key, "executor")) {
             c.executor = std.meta.stringToEnum(Executor, try string(arena, val, diag)) orelse
-                return bad(diag, "executor must be \"native\" or \"wasmtime\"");
+                return bad(diag, "executor must be \"native\", \"wasmtime\" or \"hvf\"");
         } else if (std.mem.eql(u8, key, "exec")) {
             c.exec = try boolean(val, diag);
         } else if (std.mem.eql(u8, key, "allow_origins")) {
@@ -197,6 +246,17 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, diag: *Diag) Error!Conf
                 try list.append(arena, s);
             }
             c.services = try list.toOwnedSlice(arena);
+        } else if (std.mem.eql(u8, key, "volumes")) {
+            const msg = "volumes must be an array of \"NAME=DIR[:SIZE][:/GUEST/PATH][:block]\" (a block volume needs a SIZE of at least 64M)";
+            var items: std.ArrayList([]const u8) = .empty;
+            try strings(arena, val, &items, diag, msg);
+            var list: std.ArrayList(Volume) = .empty;
+            for (items.items) |item| {
+                const v = parseVolume(item) orelse return bad(diag, msg);
+                for (list.items) |o| if (std.mem.eql(u8, o.name, v.name)) return bad(diag, "two volumes have the same name");
+                try list.append(arena, v);
+            }
+            c.volumes = try list.toOwnedSlice(arena);
         } else {
             diag.msg = "unknown key";
             return error.UnknownKey;
@@ -422,4 +482,18 @@ test "random and mutated configs: a Config or an error naming a line, never a cr
                 try std.testing.expect(std.mem.startsWith(u8, t, "unix:") or splitHostPort(t) != null);
         }
     }
+}
+
+test "volume entries" {
+    const v = parseVolume("work=/srv/kw/work").?;
+    try std.testing.expectEqualStrings("/srv/kw/work", v.dir);
+    try std.testing.expect(!v.block);
+    const b = parseVolume("home=/srv/kw:200G:/home:block").?;
+    try std.testing.expect(b.block);
+    try std.testing.expectEqual(200 << 30, b.size);
+    try std.testing.expectEqualStrings("/home", b.path);
+    try std.testing.expectEqual(null, parseVolume("x=/srv:block"));
+    try std.testing.expectEqual(null, parseVolume("a/b=/srv"));
+    try std.testing.expectEqual(null, parseVolume("x=srv"));
+    try std.testing.expectEqual(null, parseVolume("x=/srv:/a:/b"));
 }

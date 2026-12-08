@@ -15,11 +15,13 @@ import { glUrl, kernelSmpUrl, kernelUrl, vkShaderUrl } from "virtual:unkernel-ke
 export * from "../../js/core/index.ts";
 // The resource machines' offers before the boot (nodes.ts probeNodes()).
 export { KwNode } from "../../js/core/kwnode.ts";
+export { NodeVolumeDisk, prepareDataVolume } from "../../js/core/kwnode/volume.ts";
 export { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "../../js/web/memory.ts";
 export { DATA_DISK_NAME, DataDiskSpaceError, dataDiskInfo, fenceDataDisk, importDataDisk, openDataDisk, openDistroDisk, resetDataDisk } from "../../js/web/disk.ts";
 export type { DataDiskBackend, DataDiskInfo } from "../../js/web/disk.ts";
 export { opfsAvailable, opfsBlocker } from "../../js/web/opfs.ts";
 export { createAudioOut } from "../../js/web/audio.ts";
+export type { AudioOut } from "../../js/web/audio.ts";
 export { createAudioIn } from "../../js/web/audio-in.ts";
 export { createCamera } from "../../js/web/camera.ts";
 export type { CameraColour } from "../../js/web/camera-encoder.ts";

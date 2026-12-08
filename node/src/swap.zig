@@ -15,6 +15,7 @@
 //! (lease.zig).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const flate = std.compress.flate;
 const proto = @import("proto.zig");
 
@@ -39,7 +40,7 @@ pub const Store = struct {
     gpa: std.mem.Allocator,
     /// Bytes, a multiple of the page size.
     size: u64,
-    map: []align(page) u8,
+    map: []align(std.heap.page_size_min) u8,
     /// Bit i: page i holds data (not all zeros).
     present: std.DynamicBitSetUnmanaged,
     n_present: u64 = 0,
@@ -191,6 +192,17 @@ pub const Store = struct {
             s.n_present -= 1;
         };
         const p = s.map[@intCast(idx * page)..][0..@intCast(n * page)];
+        if (builtin.os.tag.isDarwin()) {
+            // macOS's DONTNEED keeps the bytes (pages read as zeros only on
+            // Linux): zeroed here, and the host's 16 KiB pages wholly inside
+            // given back (FREE_REUSABLE: they read zeros or these zeros).
+            @memset(p, 0);
+            const host = std.heap.pageSize();
+            const a = std.mem.alignForward(usize, @intFromPtr(p.ptr), host);
+            const e = std.mem.alignBackward(usize, @intFromPtr(p.ptr) + p.len, host);
+            if (e > a) std.posix.madvise(@ptrFromInt(a), e - a, std.c.MADV.FREE_REUSABLE) catch {};
+            return;
+        }
         std.posix.madvise(@alignCast(p.ptr), p.len, std.posix.MADV.DONTNEED) catch @memset(p, 0);
     }
 

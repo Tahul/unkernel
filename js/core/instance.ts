@@ -28,12 +28,15 @@ import { prepareGl, startGl, type GlHost, type GlModuleSource, type GlOption } f
 import { prepareVk, startVk, type VkHost, type VkOption, type VkPlatform } from "./vk.ts";
 import type { VkExternalRef } from "./vk-host.ts";
 import type { AppOpener } from "./kwnode/app.ts";
+import type { NodeDisplayOpener } from "./kwnode/display.ts";
 import { leaseOf, leaseRemoteCores, type RemoteCores, type RemoteLease } from "./kwnode/cores.ts";
 import type { RemoteCpuReport } from "./kwnode/cpu.ts";
 import { connectHead } from "./kwnode/head.ts";
 import { attachNodes, type NodeSpec } from "./kwnode/nodes.ts";
 import type { KwNodeReport } from "./kwnode/report.ts";
 import { NodeSwapDisk } from "./kwnode/swap.ts";
+import { openVolume, prepareDataVolume, type NodeVolumeDisk, type VolumeAttachSpec, type VolumeCacheStore } from "./kwnode/volume.ts";
+import type { VolumesOptions } from "./kwnode/volumes.ts";
 import type { KwNode, KwNodeTraffic } from "./kwnode.ts";
 import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
@@ -412,6 +415,24 @@ export interface CreateKernelOptions {
 	 * Default true.
 	 */
 	nodeSwap?: boolean;
+	/**
+	 * The nodes' volumes (node/README.md, Volumes): each mounted in the guest
+	 * at its configured path or /mnt/NODE/NAME. false: none. `enabled` picks
+	 * them (default all); `cacheBytes` caps a block volume's local cache
+	 * (Platform.volumeCacheStore; default 20 GiB with a store, 0: none);
+	 * `holder` is what another guest that finds a block volume held is told
+	 * (default "an unkernel guest"). Default: all of them.
+	 */
+	volumes?: boolean | { enabled?: (node: string, name: string) => boolean; cacheBytes?: number; holder?: string };
+	/**
+	 * A node's block volume as the guest's persistent data disk (node/README.md,
+	 * Volumes): claimed before the boot, so the guest's root changes and /data
+	 * live on the node, the same from any machine. A volume as kwnode made
+	 * it is used as it is (an empty ext4), or written with `from` (a
+	 * kwsparse or raw image: an earlier data disk to move there); one that
+	 * holds anything else is refused. Instead of a `data` disk spec.
+	 */
+	dataVolume?: VolumeAttachSpec & { from?: Uint8Array };
 	/** @internal Worker mode, in the worker: the owner's leases of remote CPUs (and swap), one per node. */
 	remoteLeases?: RemoteLease[];
 	/** At the exit, read the nodes' counters before their leases end, for nodeStats(). Default false. */
@@ -422,6 +443,14 @@ export interface CreateKernelOptions {
 	 * called on this thread, in worker mode too. Without it `kwapp` fails.
 	 */
 	onApp?: AppOpener;
+	/**
+	 * Called once per node that shows macOS apps and simulators (OFFER bit
+	 * 12; kwnode/display.ts NodeDisplay; node/DISPLAY.md), on this thread, in
+	 * worker mode too: open() starts a session (a virtual display of the
+	 * Mac, its windows as video), which the guest's `kwmac` then uses; with
+	 * none open, `kwmac` calls its onWant(). Without it `kwmac` fails.
+	 */
+	onNodeDisplay?: NodeDisplayOpener;
 	/**
 	 * Guest VA-API (va.ts, va/PROTOCOL.md): the guest's libva driver
 	 * (kw_drv_video.so, which libva loads for the virtio-gpu device as
@@ -598,6 +627,8 @@ export interface Platform {
 	vk?: () => VkPlatform;
 	/** The Tailscale client (`net.tailscale`), imported on demand (tailscale-load.ts); the entries have it, the kernel workers not (it runs on the owner). */
 	tailscale?: () => Promise<typeof import("./tailscale/client.ts")>;
+	/** A node volume's local cache (kwnode/volume.ts), by key; without it volumes have none. Node: files; browsers: OPFS, in the kernel's worker only. */
+	volumeCacheStore?: (key: string) => Promise<VolumeCacheStore>;
 }
 
 /**
@@ -623,6 +654,15 @@ export interface KernelHandle {
 	resize(cols: number, rows: number): void;
 	/** Ask the guest to sync its file systems and disks; true once persistent disks have flushed. */
 	sync(opts?: { timeout?: number }): Promise<boolean>;
+	/**
+	 * Claims a node's block volume and adds it to the running guest as a
+	 * disk (hotplug; node/README.md, Volumes): its index (/dev/wd + 'a' +
+	 * index). Rejects while another guest holds the volume (KwNodeError
+	 * code 3), or if the guest has 16 disks already.
+	 */
+	attachVolume(spec: VolumeAttachSpec): Promise<number>;
+	/** Removes disk `index` that attachVolume() added and gives its claim up. */
+	detachVolume(index: number): Promise<void>;
 	/** Stop the kernel now (no clean shutdown). Resolves with the exit. */
 	stop(res?: { code?: number; reason?: string }): Promise<ExitResult>;
 	/** Save the machine; resume it with createKernel({ restore }) (see KernelInstance.snapshot()). */
@@ -1083,6 +1123,34 @@ export class KernelInstance implements KernelHandle {
 	}
 
 	/** @internal Disks built from specs, closed (after their last save) when the kernel exits. */
+	/** The platform's volume cache stores (Platform.volumeCacheStore). */
+	volumeCacheStore?: (key: string) => Promise<VolumeCacheStore>;
+	#volumes = new Map<number, NodeVolumeDisk>();
+
+	async attachVolume(spec: VolumeAttachSpec): Promise<number> {
+		const disk = await openVolume(spec, this.volumeCacheStore, (m) => this.kernel.log(m));
+		if (this.kernel.result) {
+			await disk.close();
+			throw new Error("the kernel has exited");
+		}
+		const i = this.kernel.block.attach(disk);
+		if (i < 0) {
+			await disk.close();
+			throw new Error("the guest has 16 disks already");
+		}
+		this.#volumes.set(i, disk);
+		this.#owned.push(disk);
+		return i;
+	}
+
+	async detachVolume(index: number): Promise<void> {
+		const d = this.#volumes.get(index);
+		if (!d) throw new Error(`disk ${index} is not a volume attached by attachVolume()`);
+		this.#volumes.delete(index);
+		this.kernel.block.detach(index);
+		await d.close();
+	}
+
 	own(disks: BlockDevice[]): void {
 		this.#owned.push(...disks);
 	}
@@ -1363,10 +1431,10 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		vm.startCommands(commands);
 		vm.attachGl(startGl(glPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
 		vm.attachVk(startVk(vkPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m))));
-		if (opts.nodes?.length || head) attachNodes(vm, opts.nodes ?? [], vm.vsock, { vk: !!vkPrep, gl: !!glPrep }, wlog, wremote, !!opts.nodeStats, head, opts.onApp);
+		if (opts.nodes?.length || head) attachNodes(vm, opts.nodes ?? [], vm.vsock, { vk: !!vkPrep, gl: !!glPrep }, wlog, wremote, !!opts.nodeStats, head, opts.onApp, volumesOptions(opts.volumes, opts.dataVolume), opts.onNodeDisplay);
 		// The worker attached the swap disks last (after the distro image and the disks), in the leases' order.
 		if (opts.nodeSwap !== false && vm.vsock) {
-			let index = (opts.distro !== undefined ? 1 : 0) + (opts.disks?.length ?? 0);
+			let index = (opts.distro !== undefined ? 1 : 0) + (opts.disks?.length ?? 0) + (opts.dataVolume ? 1 : 0);
 			for (const [i, l] of wleases.entries()) if (l.swapBytes) swapOn(vm, index++, l.swapBytes, wlog, wremote[i]!.node);
 		}
 		vm.attachVa(startVa(vaPrep, vm.vsock, opts.log ?? ((m: string) => console.error(m)), glPrep?.gpu, cameraStore));
@@ -1418,7 +1486,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const lastRemote = leases.at(-1);
 	// With a node's swap, PID 1 keeps its memory (kw.lock_init): a page of its on a lost node would take the guest down.
 	const nodeSwapped = opts.nodeSwap !== false && leases.some((l) => l.swapBytes);
-	const cmdline = (lastRemote ? `${baseCmdline} isolcpus=domain,${leases[0]!.first}-${lastRemote.first + lastRemote.cores - 1}` : baseCmdline)
+	let cmdline = (lastRemote ? `${baseCmdline} isolcpus=domain,${leases[0]!.first}-${lastRemote.first + lastRemote.cores - 1}` : baseCmdline)
 		+ (nodeSwapped ? " kw.lock_init" : "");
 	// Each node's memory as swap: the last disks, in the leases' order (the owner turns them on in worker mode).
 	const swapDisks: { disk: NodeSwapDisk; bytes: number; node?: KwNode }[] = [];
@@ -1430,7 +1498,23 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			else log(`[host] kwnode: no swap disk: ${(r.reason as Error).message}`);
 		}
 	}
-	const kdisks = [...disks, ...swapDisks.map((s) => s.disk)];
+	let dataDisk: NodeVolumeDisk | undefined;
+	let dataLabel = "kwdata";
+	if (opts.dataVolume) {
+		const { from, ...spec } = opts.dataVolume;
+		try {
+			dataDisk = await openVolume(spec, platform.volumeCacheStore, log);
+			dataLabel = await prepareDataVolume(dataDisk, from, log, bundled.datadisk);
+			log(`[host] data disk: volume ${spec.name} of kwnode ${dataDisk.nodeName} (${Math.round(dataDisk.size / 2 ** 20)} MiB${dataDisk.cache ? `, ${Math.round(dataDisk.cache.heldBytes / 2 ** 20)} MiB of it cached here` : ""})`);
+		} catch (e) {
+			await dataDisk?.close();
+			closeNodes(remotes, swapDisks);
+			throw new BootError("boot", `data volume ${spec.name}: ${(e as Error).message}`, { cause: e });
+		}
+		owned.push(dataDisk);
+		if (dataLabel !== "kwdata") cmdline += ` kw.data=${dataLabel}`;
+	}
+	const kdisks = [...disks, ...(dataDisk ? [dataDisk] : []), ...swapDisks.map((s) => s.disk)];
 
 	let tailscale: TailscaleClient | undefined;
 	let net: NetDevice | undefined;
@@ -1524,6 +1608,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		});
 		kernelRef = kernel;
 		instance = new KernelInstance(kernel, module, cmdline, net, compileMs);
+		instance.volumeCacheStore = platform.volumeCacheStore;
 	} catch (e) {
 		void tailscale?.close();
 		closeNodes(remotes, swapDisks);
@@ -1593,16 +1678,23 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		tailscale.attachGuest((script, sig) => instance.exec("sh", ["-c", script], { signal: sig, user: "root" }) as Promise<{ exitCode: number | null; stdout: string; stderr: string }>);
 	instance.attachGl(startGl(glPrep, vsock, log));
 	instance.attachVk(startVk(vkPrep, vsock, log));
-	if (vsock) for (const [i, s] of swapDisks.entries()) swapOn(instance, disks.length + i, s.bytes, log, s.node);
+	if (vsock) for (const [i, s] of swapDisks.entries()) swapOn(instance, disks.length + (dataDisk ? 1 : 0) + i, s.bytes, log, s.node);
 	if (opts.nodes?.length || head) {
 		nodesAttached = true;
-		attachNodes(instance, opts.nodes ?? [], vsock, { vk: !!vkPrep, gl: !!glPrep }, log, remotes, !!opts.nodeStats, head, opts.onApp);
+		attachNodes(instance, opts.nodes ?? [], vsock, { vk: !!vkPrep, gl: !!glPrep }, log, remotes, !!opts.nodeStats, head, opts.onApp, volumesOptions(opts.volumes, opts.dataVolume), opts.onNodeDisplay);
 	}
 	instance.attachVa(startVa(vaPrep, vsock, log, glPrep?.gpu, cameraStore));
 	// The closures made here (progress, write, ...) live as long as the kernel and keep this scope, `opts`
 	// with it: the snapshot goes, so that a caller who drops it once this resolved does not hold it here.
 	opts = { ...opts, restore: undefined };
 	return instance;
+}
+
+/** createKernel's `volumes` as the nodes' code takes them. */
+function volumesOptions(v: CreateKernelOptions["volumes"], data: CreateKernelOptions["dataVolume"]): VolumesOptions | false {
+	if (v === false) return false;
+	const o = typeof v === "object" ? v : {};
+	return { enabled: o.enabled, cacheBytes: o.cacheBytes ?? 20 * 2 ** 30, holder: o.holder ?? "an unkernel guest", dataVolume: data && { url: data.url, name: data.name } };
 }
 
 function closeNodes(remotes: readonly RemoteCores[], swap: readonly { disk: NodeSwapDisk }[]): void {

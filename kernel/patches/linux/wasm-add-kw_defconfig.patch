@@ -33,9 +33,9 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 300 ++++++++++++++++++++++++++++++++
+ arch/wasm/configs/kw_defconfig  | 307 ++++++++++++++++++++++++++++++++
  arch/wasm/configs/kw_smp.config |  46 +++++
- 2 files changed, 346 insertions(+)
+ 2 files changed, 353 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -43,7 +43,7 @@ diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,307 @@
 +# unkernel: wasm64 kernel, emulated arm64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
@@ -323,16 +323,23 @@ new file mode 100644
 +CONFIG_NET_9P_FD=y
 +CONFIG_9P_FS=y
 +# The NFSv4.2 client for /kw, a kwnode's tree the SDK serves at 10.0.2.4
-+# (node/README.md): no v2, v3 or v4.0, no Kerberos; NFS_V4 selects KEYS (the
++# (node/README.md) and v3 for a macOS node's nfsd (v3 only; mounted nolock): no
++# v2 or v4.0, no Kerberos; NFS_V4 selects KEYS (the
 +# idmapper), which the kubelet also needs (it sets kernel.keys sysctls)
 +CONFIG_KEYS=y
 +CONFIG_NFS_FS=y
 +# CONFIG_NFS_V2 is not set
-+# CONFIG_NFS_V3 is not set
++CONFIG_NFS_V3=y
 +CONFIG_NFS_V4=y
 +# CONFIG_NFS_V4_0 is not set
 +CONFIG_NFS_V4_2=y
 +# CONFIG_RPCSEC_GSS_KRB5 is not set
++# FS-Cache for NFS mounts of the nodes' shared volumes (node/README.md, Volumes):
++# their file data kept on the guest's data disk across boots (cachefiles, kept by
++# kwbox fscache)
++CONFIG_FSCACHE=y
++CONFIG_NFS_FSCACHE=y
++CONFIG_CACHEFILES=y
 +CONFIG_PRINTK_TIME=y
 +# clang's wasm backend gives every variadic call its own 16-byte stack slot
 +# for the argument buffer and never shares them, so a function with many

@@ -10,9 +10,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync } from "node:fs";
 import { connect as netConnect, createServer, type AddressInfo, type Socket } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { KwNode, KwNodeError } from "../js/core/kwnode.ts";
 
@@ -55,6 +55,8 @@ async function startNode(extra = "", env: Record<string, string> = {}, cores = 1
 }
 
 const skip = !existsSync(kwnodeBin) && `no ${kwnodeBin} (zig build first)`;
+// A Mac with Apple Silicon: the node runs its cores on Hypervisor.framework (its default executor).
+const hvf = process.platform === "darwin" && process.arch === "arm64";
 
 test("config: refuses what the file or the machine cannot give", { skip }, () => {
 	const run = (body: string) => spawnSync(kwnodeBin, ["--config", writeConfig(`c${Math.random()}.toml`, body), "--check"], { encoding: "utf8" });
@@ -77,7 +79,7 @@ test("handshake, offer, ping, leases shared between guests", { skip }, async () 
 		assert.equal(a.offer.cores, 2);
 		assert.equal(a.offer.ramBytes, 256 * MiB);
 		assert.equal(a.offer.gpuVk, false);
-		assert.equal(a.offer.executor, "native");
+		assert.equal(a.offer.executor, hvf ? "hvf" : "native");
 		assert.ok((await a.ping()) < 1000);
 		await assert.rejects(a.lease({ cores: 3 }), (e: KwNodeError) => e.code === 4);
 		const la = await a.lease({ cores: 1, ramBytes: 64 * MiB });
@@ -238,7 +240,12 @@ test("remote core: the harness's guests give the same output as local runs", { s
 			const local = spawnSync(harness, [elf, ...args], { encoding: "utf8" });
 			const remote = spawnSync(harness, ["--stats", "--remote", `127.0.0.1:${n.port}`, "--token", TOKEN, elf, ...args], { encoding: "utf8" });
 			assert.equal(remote.status, local.status, `${g}: exit status (${remote.stderr})`);
-			assert.equal(remote.stdout, local.stdout, `${g}: output`);
+			// On a Mac the node's cores are the CPU (Hypervisor.framework): a
+			// store-exclusive to an address outside the marked granule may
+			// succeed there (the architecture leaves it to the core; kwemu and
+			// QEMU fail it), so atomictest's s4 and mem[4] are the hardware's.
+			const hw = (s: string) => hvf ? s.replace(/^(stxr status +\d+ \d+ \d+ )\d+( \d+ \S+ )\S+$/m, "$1?$2?") : s;
+			assert.equal(hw(remote.stdout), hw(local.stdout), `${g}: output`);
 			assert.match(remote.stderr, /\[remote\] node=kwnode round_trips=\d+/);
 		}
 	} finally {
@@ -612,9 +619,18 @@ test("a lease's core runs on one connection: its owner's or the one that joined 
 	}
 });
 
-// Needs root, bubblewrap, setpriv, the user kwuser and /kw (node/README.md, Remote execution).
-const execSkip = skip || (process.getuid?.() !== 0 && "not root") || (!existsSync("/usr/bin/bwrap") && "no bubblewrap") || (!existsSync("/kw") && "no /kw") ||
-	(spawnSync("id", ["-u", "kwuser"]).status !== 0 && "no kwuser");
+// Linux: needs root, bubblewrap, setpriv, the user kwuser and /kw (node/README.md,
+// Remote execution). macOS: any user but root, and sandbox-exec (macOS nodes);
+// programs run as the user that runs the test.
+const darwin = process.platform === "darwin";
+const execSkip = skip || (darwin
+	? (process.getuid?.() === 0 && "root") || (!existsSync("/usr/bin/sandbox-exec") && "no sandbox-exec")
+	: (process.getuid?.() !== 0 && "not root") || (!existsSync("/usr/bin/bwrap") && "no bubblewrap") || (!existsSync("/kw") && "no /kw") ||
+		(spawnSync("id", ["-u", "kwuser"]).status !== 0 && "no kwuser"));
+/** A process's open descriptors. */
+const openFds = (pid: number) => darwin
+	? spawnSync("lsof", ["-p", String(pid)], { encoding: "utf8" }).stdout.trim().split("\n").filter((l) => /^\S+\s+\d+\s+\S+\s+\d+/.test(l)).length
+	: spawnSync("ls", [`/proc/${pid}/fd`], { encoding: "utf8" }).stdout.trim().split("\n").length;
 
 test("EXEC: the request and stdin sent right behind the OPEN, before OPENED", { skip: execSkip }, async () => {
 	const n = await startNode("exec = true\n");
@@ -669,8 +685,13 @@ test("EXEC: output, exit status, stdin, env, signals, a pty, the sandbox, teardo
 		assert.equal(missing.exit![0], 0);
 		assert.notEqual(missing.exit![1], 0);
 		assert.match(missing.stderr, /nonexistent/);
-		// The environment as given, and PWD.
-		assert.equal((await run({ argv: ["/usr/bin/env"], env: { FOO: "bar baz", KW_X: "1" } })).stdout, "FOO=bar baz\nKW_X=1\nPWD=/kw\n");
+		// The environment as given, and PWD (macOS: also the user's HOME, USER, PATH and the like).
+		const env = (await run({ argv: ["/usr/bin/env"], env: { FOO: "bar baz", KW_X: "1", ...(darwin && { HOME: "/kw/home/user", PATH: "/usr/bin:/bin" }) } })).stdout;
+		if (darwin) {
+			const home = realpathSync(homedir());
+			for (const l of ["FOO=bar baz", "KW_X=1", `PWD=${home}`, `HOME=${home}`, `USER=${process.env.USER}`]) assert.ok(env.split("\n").includes(l), `${l} in\n${env}`);
+			assert.match(env, /^PATH=\/usr\/bin:\/bin:\/opt\/homebrew\/bin:/m, "the request's PATH, then macOS's directories it lacks");
+		} else assert.equal(env, "FOO=bar baz\nKW_X=1\nPWD=/kw\n");
 		// stdin, in pieces, then EOF; more than a pipe holds.
 		const big = "x".repeat(300_000);
 		const cat = await run({ argv: ["/bin/cat"] }, [msg(1, "abc "), msg(1, big), msg(2)]);
@@ -686,28 +707,35 @@ test("EXEC: output, exit status, stdin, env, signals, a pty, the sandbox, teardo
 		assert.deepEqual(sig.exit, [1, 15]);
 		const trapped = await run({ argv: ["/bin/sh", "-c", "trap 'echo got INT; exit 9' INT; echo ready; sleep 30 & wait"] }, (r) => (r.stdout === "ready\n" ? [msg(3, Buffer.from([2]))] : undefined));
 		assert.deepEqual([trapped.stdout, trapped.exit], ["ready\ngot INT\n", [0, 9]]);
-		// The sandbox: kwuser, cwd in /kw, its own PIDs and /tmp, no /root or /home, / read-only.
-		const sb = await run({ argv: ["/bin/sh", "-c", "id -un; pwd; echo $$; ls /tmp | wc -l; ls /root /home 2>&1 | wc -l; touch /usr/x 2>/dev/null || echo ro; ulimit -Sn"], cwd: "/root" });
-		const [who, pwd, pid, tmp, hidden, ro, nofile] = sb.stdout.trim().split("\n");
-		assert.deepEqual([who, pwd, ro], ["kwuser", "/kw", "ro"]);
-		assert.ok(Number(pid) < 10, `pid ${pid} in its own namespace`);
-		assert.equal(tmp, "0");
-		assert.equal(hidden, "2", "/root and /home do not exist");
-		assert.equal(nofile, "1024", "the soft NOFILE limit kwnode started with, not its raised one");
-		const limits = readFileSync(`/proc/${n.proc.pid}/limits`, "utf8").match(/Max open files\s+(\d+)\s+(\d+)/)!;
-		assert.equal(limits[1], limits[2], "kwnode's own soft NOFILE limit is its hard one");
-		// The guest's environment reaches the program alone, not bwrap or
-		// setpriv, which run as root (LD_PRELOAD there would be root here): the
-		// dynamic loader of /bin/true alone reports its statistics.
-		const ld = await run({ argv: ["/bin/true"], env: { LD_DEBUG: "statistics" } });
-		assert.equal(ld.stderr.split("total startup time in dynamic loader").length - 1, 1, ld.stderr);
-		// No capability, no way to get one.
-		const caps = (await run({ argv: ["/bin/sh", "-c", "grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status"] })).stdout;
-		for (const k of ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]) assert.match(caps, new RegExp(`^${k}:\\s+0+$`, "m"), caps);
-		assert.match(caps, /^NoNewPrivs:\s+1$/m);
+		if (darwin) {
+			// The sandbox: this user, in its home; writes only where the profile allows.
+			const shared = "/Users/Shared";
+			const sb = await run({ argv: ["/bin/sh", "-c", `id -un; pwd; touch "$HOME/.kwnode-test" && rm "$HOME/.kwnode-test" && echo home; touch "$TMPDIR/kwnode-test" && rm "$TMPDIR/kwnode-test" && echo tmp; touch ${shared}/kwnode-test 2>/dev/null || echo denied; mkdir "$HOME/Library/LaunchAgents/kwnode-test" 2>/dev/null || echo agents`], cwd: "/root" });
+			assert.deepEqual(sb.stdout.trim().split("\n"), [process.env.USER, realpathSync(homedir()), "home", "tmp", "denied", "agents"]);
+		} else {
+			// The sandbox: kwuser, cwd in /kw, its own PIDs and /tmp, no /root or /home, / read-only.
+			const sb = await run({ argv: ["/bin/sh", "-c", "id -un; pwd; echo $$; ls /tmp | wc -l; ls /root /home 2>&1 | wc -l; touch /usr/x 2>/dev/null || echo ro; ulimit -Sn"], cwd: "/root" });
+			const [who, pwd, pid, tmp, hidden, ro, nofile] = sb.stdout.trim().split("\n");
+			assert.deepEqual([who, pwd, ro], ["kwuser", "/kw", "ro"]);
+			assert.ok(Number(pid) < 10, `pid ${pid} in its own namespace`);
+			assert.equal(tmp, "0");
+			assert.equal(hidden, "2", "/root and /home do not exist");
+			assert.equal(nofile, "1024", "the soft NOFILE limit kwnode started with, not its raised one");
+			const limits = readFileSync(`/proc/${n.proc.pid}/limits`, "utf8").match(/Max open files\s+(\d+)\s+(\d+)/)!;
+			assert.equal(limits[1], limits[2], "kwnode's own soft NOFILE limit is its hard one");
+			// The guest's environment reaches the program alone, not bwrap or
+			// setpriv, which run as root (LD_PRELOAD there would be root here): the
+			// dynamic loader of /bin/true alone reports its statistics.
+			const ld = await run({ argv: ["/bin/true"], env: { LD_DEBUG: "statistics" } });
+			assert.equal(ld.stderr.split("total startup time in dynamic loader").length - 1, 1, ld.stderr);
+			// No capability, no way to get one.
+			const caps = (await run({ argv: ["/bin/sh", "-c", "grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status"] })).stdout;
+			for (const k of ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]) assert.match(caps, new RegExp(`^${k}:\\s+0+$`, "m"), caps);
+			assert.match(caps, /^NoNewPrivs:\s+1$/m);
+		}
 		// A pty: its size, a resize, the line discipline's echo, EOF as ^D.
 		let resized = false;
-		// (bubblewrap shows the terminal as /dev/console.)
+		// (bubblewrap shows the terminal as /dev/console; macOS as /dev/ttysN.)
 		const tty = await run({ argv: ["/bin/sh", "-c", "test -t 0 && test -t 1 && echo tty; stty size; read x; stty size; cat"], tty: true, cols: 100, rows: 30 }, (r) => {
 			if (resized || !r.stdout.includes("30 100")) return;
 			resized = true;
@@ -744,10 +772,9 @@ test("EXEC: output, exit status, stdin, env, signals, a pty, the sandbox, teardo
 		}
 		assert.ok(gone, "killed after 5 s");
 		// No descriptor leaked across all of that.
-		const fds = () => spawnSync("ls", [`/proc/${n.proc.pid}/fd`], { encoding: "utf8" }).stdout.trim().split("\n").length;
-		const before = fds();
+		const before = openFds(n.proc.pid!);
 		for (let i = 0; i < 5; i++) await run({ argv: ["/bin/true"], tty: i % 2 === 1 });
-		assert.equal(fds(), before);
+		assert.equal(openFds(n.proc.pid!), before);
 		c.ws.close();
 	} finally {
 		n.proc.kill();
