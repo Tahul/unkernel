@@ -162,6 +162,8 @@ export function createUi(cfg: Config) {
 		tsserverkey: cfg.tsServerKey,
 		tshost: cfg.tsHost,
 		node: cfg.node,
+		head: cfg.head,
+		machineuse: cfg.machineUse,
 		volumes: cfg.volumes ? "on" : "off",
 		voloff: cfg.volOff.join(","),
 		datanode: cfg.dataNode ?? "",
@@ -703,6 +705,8 @@ export function createUi(cfg: Config) {
 		set("tsserverkey", o.tsserverkey.trim() || null);
 		set("tshost", o.tshost.trim() || null);
 		set("node", formatNodes(parseNodes(o.node)) || null);
+		set("head", o.head.trim() || null);
+		set("machineuse", o.machineuse.trim() || null);
 		set("volumes", o.volumes === "off" ? "0" : null);
 		set("voloff", o.voloff.split(",").map((v) => v.trim()).filter(Boolean).join(",") || null);
 		set("datanode", o.datanode.trim() || null);

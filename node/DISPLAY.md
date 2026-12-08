@@ -19,6 +19,10 @@ from the tab to kwdisplay, 0x40-0x7f the other way.
 
 ## The session
 
+A stream whose first records are APPS_GET or SIMS_GET gets APPS or SIMS
+without a session (no display is made): the tab's menus list a Mac's apps
+that way. A HELLO after them starts a session as usual.
+
 - **One virtual display per session** (CGVirtualDisplay): HELLO's
   `width` x `height` points at `scale` (1 or 2), refreshed up to `fps`
   Hz, placed to the right of the Mac's other displays, no wallpaper (black)
@@ -48,7 +52,7 @@ from the tab to kwdisplay, 0x40-0x7f the other way.
 
 | Type | Name | Payload |
 | --- | --- | --- |
-| 0x01 | HELLO | JSON `{version: 1, session, width, height, scale, fps, codecs: ["hevc", "h264"], lossless, audio, webtransport}`: the first record |
+| 0x01 | HELLO | JSON `{version: 1, session, width, height, scale, fps, codecs: ["hevc", "h264"], lossless, audio, webtransport, cascade?}` (`cascade`: `[x, y]` points, where the session's new windows start cascading; default `[20, 12]`): the first record (but for APPS_GET and SIMS_GET, The session) |
 | 0x02 | PING | `f64 sent` (the tab's wall clock, ms) |
 | 0x03 | LAUNCH | JSON `{id, app, args?, urls?, join?}`: `app` a bundle id or an `.app` path; `id` the tab's, echoed by LAUNCHED |
 | 0x04 | APPS_GET | none: answered by APPS |
@@ -59,9 +63,7 @@ from the tab to kwdisplay, 0x40-0x7f the other way.
 | 0x09 | KEYFRAME | `u32 stream`: the next frame of that stream is a key frame (the tab's decoder was reset or lost a frame) |
 | 0x0a | DISPLAY_SET | JSON `{width?, height?, scale?, fps?, bitrate?}`: the tab resized; WELCOME's `display` comes again |
 | 0x0b | SIMS_GET | none: answered by SIMS |
-| 0x0c | SIM_OPEN | JSON `{udid, boot?}`: shows a simulator (booting it if `boot`); answered by SIM_WINDOW |
-| 0x0d | SIM_INPUT | JSON `{udid, ...}`: one baguette input command (its `input` wire protocol: touches, buttons, keys, scroll, in the device's points) |
-| 0x0e | SIM_CLOSE | JSON `{udid, shutdown?}` |
+| 0x0c | SIM_OPEN | JSON `{id, udid}`: opens the simulated device in Xcode's Simulator on the session's display, booting it; answered by LAUNCHED (Simulator's pid) |
 | 0x0f | DROP | JSON `{x, y, paths}`: drops files (paths on the node, e.g. in a volume) at display point x, y |
 | 0x10 | AUDIO_IN | `f64 captured`, one Opus packet (48 kHz, mono, 20 ms): the tab's microphone, the Mac's input device `kwdisplay microphone` |
 | 0x11 | CAMERA_IN | `u8 key, f64 captured`, one H.264 access unit (Annex B): the tab's camera, the Mac's camera `kwdisplay camera` |
@@ -75,15 +77,15 @@ from the tab to kwdisplay, 0x40-0x7f the other way.
 | 0x42 | VIDEO_CONFIG | JSON `{stream, codec, codedWidth, codedHeight, description}`: a VideoDecoder configuration (`description` the hvcC or avcC in base64); before a stream's first frame and when it changes |
 | 0x43 | VIDEO_FRAME | `u32 stream, u8 flags` (bit 0 key), `f64 captured` (wall clock, ms), `u16 n`, n x `u16 x, y, w, h` (the rectangles that changed, pixels; n = 0: all), one access unit (length-prefixed NAL units, as the description says) |
 | 0x44 | TILE | `u32 stream, u16 x, y, w, h` (pixels), `u8 format` (1 PNG), the picture: the exact pixels of a region that stopped changing, drawn over the stream until a VIDEO_FRAME's rectangle touches it |
-| 0x45 | WINDOWS | JSON `[{id, pid, app, bundle, title, x, y, w, h, kind, parent?, focused, minimized}]`, front to back, every window of the display: each time one changes. `kind`: normal, panel, sheet, menu, popover, tooltip, menubar, modal |
+| 0x45 | WINDOWS | JSON `[{id, pid, app, bundle, title, x, y, w, h, kind, parent?, focused, minimized, radius?, shape?}]`, front to back, every window of the display: each time one changes. `kind`: normal, panel, sheet, menu, popover, tooltip, menubar, modal. The window's outline, once measured: `radius` (points) when it is a rectangle with rounded corners, else `shape`, the serial of its SHAPE; neither: not measured yet (draw it square) |
 | 0x46 | APPS | JSON `[{name, bundle, path, icon, running}]`: `icon` a 64x64-point PNG at 2x in base64 |
 | 0x47 | LAUNCHED | JSON `{id, pid, bundle}` or `{id, error}` |
 | 0x48 | APP_EXIT | JSON `{pid, bundle}` |
 | 0x49 | CURSOR | `u8 shown`; when shown, `u16 hot_x, hot_y` (points), `u8 scale`, a PNG: the pointer's shape (the tab draws the pointer itself, where its own is) |
 | 0x4a | CLIPBOARD | JSON as the tab's: the Mac's pasteboard changed |
-| 0x4b | AUDIO | `u32 stream, f64 captured`, one Opus packet (48 kHz, stereo, 10 ms): the session's apps' sound mixed (stream 0) or a simulator's |
-| 0x4c | SIMS | JSON `[{udid, name, runtime, family, state}]` |
-| 0x4d | SIM_WINDOW | JSON `{udid, stream, width, height, scale, title}` (points and scale of the device's screen) or `{udid, error}`; its picture is video stream `stream` |
+| 0x4b | AUDIO | `u32 stream, f64 captured`, one Opus packet (48 kHz, stereo, 10 ms): the session's apps' sound mixed (stream 0) |
+| 0x4c | SIMS | JSON `[{udid, name, runtime, family, state}]`: the simulated devices Xcode has |
+| 0x4f | SHAPE | `u32 window, u32 serial`, a PNG: the window's outline as an alpha mask (opaque inside), at its size in pixels; WINDOWS names the serial it goes with |
 | 0x4e | ERROR | JSON `{message}`: a request that failed (the session goes on) |
 
 `features` names what this kwdisplay does of: `apps`, `sims`,
@@ -136,5 +138,14 @@ H.264 (High), from VideoToolbox's hardware encoder in real time: no frame
 reordering, low-latency rate control, a key frame at the start and on
 KEYFRAME only. ScreenCaptureKit delivers a frame when the display changes,
 so a still screen sends nothing; TILEs then make it exact (`lossless`).
-Simulator streams are H.264 from baguette (`baguette stream --format
-avcc`), with their own VIDEO_CONFIG.
+Stream 0 is the only one: a simulator is Simulator's window, as any app's.
+
+## Window outlines
+
+The display's picture has the display's black where a window is not
+(its rounded corners, a popover's arrow, a device-shaped Simulator
+window). kwdisplay captures each window alone (ScreenCaptureKit, without
+its shadow) when it appears and after its size settles, and measures its
+alpha: a rounded rectangle gives `radius`, anything else a SHAPE. The tab
+clips the window to it and draws its own shadow along it, so no black
+shows and the window looks drawn by the tab.

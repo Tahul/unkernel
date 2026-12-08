@@ -6,7 +6,8 @@
 //
 // The settings below are kept in localStorage (SETTINGS_KEY: {name: value},
 // only those that differ from the defaults). Each one except ?simulate,
-// ?showcase and ?routes has a control in Settings (Options.tsx); Reboot saves
+// ?showcase and ?routes has a control in Settings (Options.tsx; the machines'
+// in their windows, components/Machine.tsx); Reboot saves
 // them there (ui.ts nextSettings()) and loads the page's bare URL. A URL
 // parameter of the same name overrides the saved one for that load (links,
 // the browser tests); the page never writes the URL. ?simulate, ?showcase
@@ -223,7 +224,11 @@
 //                                      discarded at any time), off elsewhere.
 //   ?askleave=0                        no question when the page is closed or left while such a
 //                                      machine runs (beforeunload; staying suspends)
-//   node=<url>[ <cores>][ gpu]\n...     saved only (Settings, Machine; a URL parameter is ignored,
+//   head=<url>                         saved only (Machines, machines.ts): a kwhead (node/head/README.md,
+//                                      its URL with #token=…) whose machines this load uses, each as
+//                                      machineuse= says ("NAME [CORES] [gpu]" per line; none: no cores,
+//                                      no GPU): they join node='s (boot.ts)
+//   node=<url>[ <cores>][ gpu]\n...     saved only (Machines: a machine's window, machines.ts; a URL parameter is ignored,
 //                                      as a link must not send the guest's memory to another
 //                                      machine): resource machines, one per line, each a kwnode
 //                                      (node/README.md: ws(s)://host:port/#token=…) that rents
@@ -240,6 +245,8 @@
 //                                      an http page (mixed content). Each node must list the page's origin in its
 //                                      allow_origins. No auto-suspend meanwhile (no snapshots with
 //                                      remote CPUs).
+//   volumes=0, voloff=NODE:NAME,...    the machines' volumes: none, or those not mounted (a machine's
+//                                      window, Storage, sets voloff=; volumes= has no control)
 //   ?showcase[=warm,<step>,...]        URL only: a fast scripted tour of the apps with captions;
 //                                      warm pre-installs them, step ids pick a subset
 //                                      (showcase.ts); read in launcher.ts
@@ -324,9 +331,9 @@ export const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init";
 /** localStorage: the saved settings (the header above), a JSON object of strings. */
 export const SETTINGS_KEY = "kw.settings";
 /** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
-export const SETTING_NAMES: readonly string[] = ["mem", "swap", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost", "node", "volumes", "voloff", "datanode"];
+export const SETTING_NAMES: readonly string[] = ["mem", "swap", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost", "node", "head", "machineuse", "volumes", "voloff", "datanode"];
 /** Settings a URL parameter never sets or carries (the header: node=). */
-export const SAVED_ONLY: readonly string[] = ["node"];
+export const SAVED_ONLY: readonly string[] = ["node", "head"];
 
 /** The saved settings ({} where there are none or localStorage refuses). */
 export function loadSettings(): Record<string, string> {
@@ -461,8 +468,11 @@ export interface Config {
 	autosuspendParam: string;
 	/** Its default on this device: "now" on phones and tablets, else "0". */
 	autosuspendDefault: string;
-	/** The Resource machines option: node= as saved ("": none). */
+	/** The machines added by URL: node= as saved ("": none). */
 	node: string;
+	/** The head whose machines this load uses (head=, saved only: its URL with its token; "": none) and the use chosen for each (machineuse=: "NAME [CORES] [gpu]" per line; machines.ts). */
+	head: string;
+	machineUse: string;
 	/** The kwnodes this load leases (createKernel({ nodes })): node='s where nodeBlocker() allows, 0 cores each on one CPU. */
 	nodes: NodeUse[];
 	/** Mount the resource machines' volumes (?volumes=0: none; node/README.md, Volumes). */
@@ -795,6 +805,12 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		if (why) nodeWhys.push(`${nodeHost(n.url)}: ${why}`);
 		return why ? [] : [{ url: n.url, cores: n.cores === "" ? undefined : Number(n.cores), gpu: n.gpu }];
 	});
+	// A head (machines.ts): its machines join `nodes` before the boot probes them (boot.ts headUses()).
+	const headAsked = (params.get("head") ?? "").trim();
+	const headWhy = headAsked ? nodeBlocker(headAsked) : null;
+	if (headWhy) nodeWhys.push(`the head ${nodeHost(headAsked)}: ${headWhy}`);
+	const head = headWhy ? "" : headAsked;
+	const machineUse = (params.get("machineuse") ?? "").trim();
 	if (cpus < 2 && nodes.some((n) => n.cores !== 0)) {
 		nodeWhys.push("their cores and memory need 2 or more CPUs (the SMP kernel): only their GPU this boot");
 		for (const n of nodes) n.cores = 0;
@@ -888,6 +904,8 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		verbose: params.get("verbose") === "1",
 		simulate: (url.get("simulate") || "").split(",").filter(Boolean),
 		node,
+		head,
+		machineUse,
 		nodes,
 		nodeWhy: nodeWhys.length ? nodeWhys.join("; ") : null,
 		volumes: params.get("volumes") !== "0",

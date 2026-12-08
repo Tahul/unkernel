@@ -16,7 +16,7 @@ const KWMAC_USAGE = `usage: kwmac [--on NODE] open [-W] [--join] APP [ARGS...]
        kwmac [--on NODE] apps
        kwmac [--on NODE] quit APP|PID
        kwmac [--on NODE] sims
-       kwmac [--on NODE] sim [--boot] UDID|NAME
+       kwmac [--on NODE] sim UDID|NAME
 Runs macOS apps and simulators on a macOS kwnode (the first that shows
 apps, or NODE), in windows of the page's desktop. APP: a bundle id
 (com.apple.Safari), an .app path, or a name kwmac apps lists. -W: wait for
@@ -29,7 +29,7 @@ export type KwmacArgs =
 	| { on?: string; cmd: "apps" }
 	| { on?: string; cmd: "sims" }
 	| { on?: string; cmd: "quit"; app: string }
-	| { on?: string; cmd: "sim"; sim: string; boot: boolean };
+	| { on?: string; cmd: "sim"; sim: string };
 
 /** kwmac's command line, or what to answer at once. */
 export function parseKwmac(argv: readonly string[]): KwmacArgs | { help: true } | { error: string } {
@@ -64,9 +64,7 @@ export function parseKwmac(argv: readonly string[]): KwmacArgs | { help: true } 
 	}
 	if (cmd === "quit") return a.length === 1 ? { ...at, cmd, app: a[0]! } : bad("quit: one app or pid");
 	if (cmd === "sim") {
-		const boot = a[0] === "--boot";
-		if (boot) a.shift();
-		return a.length === 1 ? { ...at, cmd, sim: a[0]!, boot } : bad("sim: one simulator");
+		return a.length === 1 ? { ...at, cmd, sim: a[0]! } : bad("sim: one simulator");
 	}
 	return cmd === undefined ? { error: KWMAC_USAGE } : bad(`unknown command ${cmd}`);
 }
@@ -107,8 +105,8 @@ export function kwmacCommand(displays: readonly NodeDisplay[]): HostCommand {
 			const l = o.sim.toLowerCase();
 			const sim = sims.find((x) => x.udid.toLowerCase() === l) ?? sims.find((x) => x.name.toLowerCase() === l);
 			if (!sim) throw new Error(`no simulator ${o.sim} (kwmac sims)`);
-			const w = await s.simOpen(sim.udid, o.boot || sim.state !== "Booted");
-			return `${w.title || sim.name}: ${w.width}x${w.height} points\n`;
+			const w = await s.simOpen(sim.udid);
+			return `${sim.name} (${sim.runtime}): in Simulator, pid ${w.pid}\n`;
 		}
 		if (o.cmd === "quit") {
 			let pid = /^\d+$/.test(o.app) ? Number(o.app) : NaN;

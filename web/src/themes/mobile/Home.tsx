@@ -17,7 +17,7 @@
 // Android: the notification shade), a swipe up `onSwipeUp` (Android: the app
 // list). Each has its tap: the search field, the status bar.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { GROUPS } from "../../apps/index.ts";
+import { liveGroups } from "../../apps/index.ts";
 import { openPinned } from "../../components/Dock.tsx";
 import { setLauncher } from "../../launcher.ts";
 import { useHomeApps, type HomeApp, type HomeFolder } from "./apps.ts";
@@ -159,7 +159,7 @@ export function FolderView({ f, dock, title, onClose, id = "m-folder" }: { f: Ho
 		box.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
 		return () => removeEventListener("keydown", key, true);
 	}, [onClose]);
-	const group = GROUPS.find((g) => g.id === f.id);
+	const group = liveGroups().find((g) => g.id === f.id);
 	return (
 		<div className="m-folder-scrim" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
 			<div ref={box} id={id} role="dialog" aria-label={f.title} className="m-folder-view">

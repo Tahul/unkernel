@@ -273,6 +273,9 @@ export interface Options {
 	tshost: string;
 	/** Resource machines (node=, saved only; config.ts parseNodes()): kwnodes whose cores, memory and GPU the guest uses, one "URL [CORES]" per line. "": none. */
 	node: string;
+	/** The head (head=, saved only) and each of its machines' use (machineuse=): machines.ts. */
+	head: string;
+	machineuse: string;
 	/** The resource machines' volumes (volumes=0: none; node/README.md, Volumes), those turned off (voloff=, "NODE:NAME" by commas) and the block volume that is the data disk (datanode=NODE:NAME, "": this browser's). */
 	volumes: "on" | "off";
 	voloff: string;

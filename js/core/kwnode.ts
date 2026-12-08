@@ -144,6 +144,8 @@ export interface KwNodeStatsCount {
 /** STATS_REPLY (KwNode.stats(); node/PROTOCOL.md). */
 export interface KwNodeStats {
 	uptime_ms: number;
+	/** The machine now: CPUs, memory (bytes), and the CPUs' cumulative ticks (busy, in all) since boot; the use between two STATS is their change. */
+	machine?: { cpus: number; mem_total: number; mem_available: number; cpu_busy?: number; cpu_total?: number };
 	leases: {
 		id: number;
 		cores: number;

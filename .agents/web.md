@@ -2120,24 +2120,51 @@ other options.
   desktop Chrome, in Firefox and on iOS. Desktop Safari and Android: not
   tried.
 
-## Resource machines
+## Machines
 
-kwnodes (node/README.md) whose cores, memory and GPU the guest uses: the
-saved-only `node=` setting (config.ts header; Settings, Machine,
-`ResourceMachines` in Options.tsx), one `URL [CORES] [gpu]` per line,
-passed as the SDK's `createKernel({ nodes })`. nodes.ts holds the setting's
-format, the probe and the routing (web/test/nodes.test.ts).
+Every kwnode (node/README.md) the page knows, each an openable app
+(machines.ts; components/Machine.tsx is a machine's window). Where they
+come from: the head (`head=`, saved only: a kwhead's URL with its token),
+whose `nodes` lists its machines with their URLs and tokens, and machines
+added by URL and token (`node=`, one `URL [CORES] [gpu]` per line). A
+tailnet peer whose port 7443 answers a token-less hello with kwnode's
+token error is offered in Add a machine. What this load uses of each:
+`node=`'s cores and gpu for added ones, `machineuse=` (`NAME [CORES]
+[gpu]`) for the head's (none: no cores, no GPU). Every machine joins the
+boot as a node (its apps, volumes, kwrun and Docker); boot.ts
+`headUses()` adds the head's before the probe. A change is saved at once
+and applies at the next boot (`rebootPending()`: a banner offers the
+reboot). nodes.ts holds `node=`'s format, the probe and the routing
+(web/test/nodes.test.ts); the SDK gets them as `createKernel({ nodes })`.
 
-- Saved only: a URL's `node=` is ignored and Reboot never puts it in the
-  URL (`SAVED_ONLY`), so a link cannot send the guest's memory elsewhere
-  and the tokens stay out of history. A row shows the URL without its
-  token and the token in a password field of its own (a URL pasted with
-  `#token=` fills it); every other place (row errors, `cfg.nodeWhy`, the
-  "Resource machines" check, the log, boot errors) shows only the host
-  (`nodeHost()`, `redactTokens()`).
-- A row whose URL the page cannot use (`nodeBlocker()`: not a URL, not
-  ws(s), ws:// from https) says why under it and is skipped at boot; a
-  blank row is not saved. Cores need 2 or more CPUs (the SMP kernel):
+- Found from the start (main.tsx `startMachines()`): each machine probed on
+  a connection of its own every 15 s while the page is visible (its offer;
+  online, offline with when it was last seen, or refused: a bad token or
+  an origin it does not allow), the head's list with it. Its kind (Mac:
+  DISPLAY streams or the hvf executor; GPU; Linux; the head) picks its
+  icon, with a status dot.
+- The menus: a `top` group "Machines" (one page app per machine, then Add
+  a machine; Settings, Machine lists them too), and per machine a group
+  without a category of its apps as openables: a Mac's applications and
+  simulators (display.ts `displayLists()`), a GPU machine's graphical
+  programs (`kwapp --list`, its `.desktop` entries), found in All
+  Applications and search, pinnable.
+- A machine's window holds one connection while open: Overview (what it
+  is and lends, why it is refused or offline, with the fix), Resources
+  (STATS' `machine` every 2 s: CPU from the CPUs' ticks, memory; traffic;
+  the head's GPU figures; an older kwnode: the head's measurement),
+  Apps, Storage (its volumes, each mounted at the next boot or not:
+  `voloff=`), Docker (its `docker` service: containers, start, stop,
+  remove, logs, a shell through kwrun when it offers exec), Settings
+  (cores, GPU, token, remove).
+- Saved only: a URL's `node=` and `head=` are ignored and Reboot never
+  puts them in the URL (`SAVED_ONLY`), so a link cannot send the guest's
+  memory elsewhere and the tokens stay out of history. A token is typed in
+  a password field of its own and never shown; every other place
+  (the machines' windows and menus, `cfg.nodeWhy`, the log, boot errors)
+  shows only the host (`nodeHost()`, `redactTokens()`).
+- A URL the page cannot use (`nodeBlocker()`: not a URL, not ws(s), ws://
+  from https) is refused by Add a machine and skipped at boot. Cores need 2 or more CPUs (the SMP kernel):
   with one, only the GPUs are used, and `cfg.nodeWhy` says so.
 - The probe: while the kernel downloads, `probeNodes()` reads every
   machine's offer at once, each on a connection closed at once (3 s,

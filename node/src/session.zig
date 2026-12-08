@@ -20,6 +20,7 @@
 //! the session points at it.
 
 const std = @import("std");
+const machine = @import("machine.zig");
 /// The errno in a VDONE: Linux's (the wire's) on every platform.
 const linux = std.os.linux;
 const os = @import("os.zig");
@@ -391,7 +392,8 @@ fn sendStats(s: *Session) !void {
     defer aw.deinit();
     const w = &aw.writer;
     try w.writeAll(&.{ @intFromEnum(proto.Type.stats_reply), 0, 0, 0, 0, 0, 0, 0 });
-    try stats.write(w, &s.node.table, s.node.started.durationTo(std.Io.Clock.awake.now(s.io)).toNanoseconds());
+    const now: stats.Now = .{ .m = machine.probe(s.io, s.gpa), .ticks = machine.cpuTicks(s.io, s.gpa) };
+    try stats.write(w, &s.node.table, s.node.started.durationTo(std.Io.Clock.awake.now(s.io)).toNanoseconds(), now);
     const frame = aw.written();
     std.mem.writeInt(u32, frame[4..8], @intCast(frame.len - 8), .little);
     try s.send(frame);

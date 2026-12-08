@@ -58,8 +58,8 @@ import {
 	useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent,
 	type ReactNode, type RefObject,
 } from "react";
-import { GROUPS } from "../apps/index.ts";
-import { isPageApp, type App, type AppIcon } from "../apps/types.ts";
+import { liveGroups, useGroups } from "../apps/index.ts";
+import { isPageApp, type App, type AppIcon, type ImageIcon } from "../apps/types.ts";
 import { reducedMotion, useLongPress } from "../hooks.ts";
 import { useInstalls, type Install } from "../installer.ts";
 import { KW } from "../kw.ts";
@@ -79,7 +79,7 @@ interface Tile {
 	id: string;
 	title: string;
 	desc: string;
-	icon: string | AppIcon;
+	icon: string | AppIcon | ImageIcon;
 	colors: [string, string];
 	/** Why it cannot run now, or null. */
 	why: string | null;
@@ -96,7 +96,7 @@ interface Folder {
 	id: string;
 	title: string;
 	desc: string;
-	icon: string | AppIcon;
+	icon: string | AppIcon | ImageIcon;
 	colors: [string, string];
 	tiles: Tile[];
 	running: boolean;
@@ -106,7 +106,6 @@ interface Folder {
 type Entry = { tile: Tile; folder?: undefined } | { folder: Folder; tile?: undefined };
 
 const GRAY: [string, string] = ["#52525b", "#18181b"];
-const GROUP_TITLE = new Map(GROUPS.map((g) => [g.id, g.title]));
 const matches = (t: Tile, q: string) => `${t.title} ${t.id} ${t.desc} ${t.group}`.toLowerCase().includes(q);
 const gradient = (c: [string, string]): CSSProperties => ({ backgroundImage: `linear-gradient(135deg, ${c[0]}, ${c[1]})` });
 const optId = (e: Entry) => (e.folder ? `launcher-folder-${e.folder.id}` : `launcher-app-${e.tile.id}`);
@@ -307,6 +306,8 @@ function Pad() {
 	/** A press outside the menu closed it: the launcher's own handlers leave that press alone. */
 	const ignoreDown = useRef(false);
 
+	const groups = useGroups();
+	const titles = useMemo(() => new Map(groups.map((g) => [g.id, g.title])), [groups]);
 	const { top, folders, all } = useMemo(() => {
 		const tileOf = (a: App): Tile => {
 			const page = isPageApp(a);
@@ -324,14 +325,15 @@ function Pad() {
 				: page ? `${a.title}: ${a.desc}` : `${a.desc}${pkgs.length ? `\nInstalls: ${pkgs.join(" ")}` : ""}\nRuns: ${a.commands.join("; ")}`;
 			return {
 				app: a, id: a.id, title: a.title, desc: a.desc, icon: a.icon ?? a.title[0]!.toUpperCase(), colors: a.colors ?? GRAY,
-				why, running, tip, group: GROUP_TITLE.get(a.group) ?? "", install,
+				why, running, tip, group: titles.get(a.group) ?? "", install,
 			};
 		};
 		const pinned: Entry[] = [], folders: Folder[] = [], all: Tile[] = [];
-		for (const g of GROUPS) {
+		for (const g of groups) {
 			const tiles = g.apps.filter((a) => !a.hidden).map(tileOf);
 			if (!tiles.length) continue;
 			all.push(...tiles);
+			if (g.category === false) continue;
 			if (g.inline) pinned.push(...tiles.map((tile) => ({ tile })));
 			else folders.push({
 				id: g.id, title: g.title, desc: g.desc ?? tiles.map((t) => t.title).join(", "), icon: g.icon ?? g.title[0]!.toUpperCase(), colors: g.colors ?? GRAY, tiles,
@@ -339,7 +341,7 @@ function Pad() {
 			});
 		}
 		return { top: [...pinned, ...folders.map((f): Entry => ({ folder: f }))], folders, all };
-	}, [stopped, terms, windows, installs]);
+	}, [stopped, terms, windows, installs, groups]);
 
 	const results = q ? all.filter((t) => matches(t, q)).map((tile): Entry => ({ tile })) : null;
 	const opened = folders.find((f) => f.id === folder);
@@ -399,7 +401,7 @@ function Pad() {
 	/** A folder's menu: Open (the folder), then Keep in Dock or Remove from Dock (its group). */
 	const folderItems = (f: Folder, idx: number): MenuEntry[] => {
 		const items: MenuEntry[] = [{ label: "Open", run: () => openFolder(f.id, idx) }];
-		const group = GROUPS.find((g) => g.id === f.id);
+		const group = liveGroups().find((g) => g.id === f.id);
 		if (canPinGroup(group)) items.push(null, dockItem({ group }));
 		return items;
 	};

@@ -33,7 +33,6 @@ final class Session {
     private var audio: AudioCapture?
     private(set) var windows: WindowTracker!
     private let input = Input()
-    private let sims: Sims
     private var observers: [pid_t: AXObserver] = [:]
     /// The session's apps: pid -> bundle id.
     private var apps: [pid_t: String] = [:]
@@ -43,6 +42,8 @@ final class Session {
     private var statsTimer: DispatchSourceTimer?
 
     var width: Int, height: Int, scale: Int, fps: Int
+    /// Where new windows start cascading (HELLO's `cascade`, points from the display's top-left; under the menu bar).
+    private var cascade = CGPoint(x: 20, y: 12)
     let hevc: Bool, lossless: Bool, wantsAudio: Bool
     var bitrate: Int?
     /// HELLO's `webtransport` (the tab can): WELCOME offers it, with this stream's token.
@@ -62,21 +63,28 @@ final class Session {
         height = max(240, min(2160, h["height"] as? Int ?? 1080))
         scale = (h["scale"] as? Int ?? 1) >= 2 ? 2 : 1
         fps = max(1, min(120, h["fps"] as? Int ?? 60))
+        if let c = h["cascade"] as? [Double], c.count == 2 { cascade = CGPoint(x: max(0, c[0]), y: max(0, c[1])) }
         let codecs = h["codecs"] as? [String] ?? ["h264"]
         hevc = codecs.contains("hevc")
         lossless = h["lossless"] as? Bool ?? true
         wantsAudio = h["audio"] as? Bool ?? true
         if let mb = h["bitrate"] as? Double { bitrate = Int(mb * 1_000_000) }
-        sims = Sims(fps: fps)
         windows = WindowTracker(queue: queue, bounds: { [weak self] in self?.bounds ?? .zero }, fps: { [weak self] in self?.fps ?? 60 })
         windows.sessionPids = { [weak self] in self?.pids ?? [] }
         windows.onChange = { [weak self] j in self?.send(record(.windows, j), .control) }
+        windows.scale = { [weak self] in self?.scale ?? 1 }
+        windows.onShape = { [weak self] id, serial, png in
+            var b = Bytes(capacity: png.count + 8)
+            b.u32(id)
+            b.u32(serial)
+            b.bytes(png)
+            self?.send(record(.shape, b.data), .control)
+        }
         input.origin = { [weak self] in self?.bounds.origin ?? .zero }
         input.hit = { [weak self] p in self?.hit(p) }
         input.focus = { [weak self] in self?.keyFocus() }
         input.onFocus = { [weak self] pid in self?.focusPid = pid }
         input.onStir = { [weak self] in self?.windows.stir() }
-        sims.send = { [weak self] r, c in self?.send(r, c) ?? false }
     }
 
     /// Global points of the display (read from any thread: the window server answers).
@@ -148,7 +156,6 @@ final class Session {
         WebTransportHub.shared?.revoke(self)
         windows.stop()
         Task { await screen?.stop(); await audio?.stop() }
-        simQueue.async { [self] in sims.closeAll() }
         let running = pids.compactMap { NSRunningApplication(processIdentifier: $0) }
         for a in running { a.terminate() }
         queue.async { [self] in
@@ -234,7 +241,7 @@ final class Session {
         case .keyframe:
             var r = Reader(p)
             guard let s = try? r.u32() else { return }
-            if s == 0 { screen?.requestKeyFrame() } else { simQueue.async { [self] in sims.keyframe(stream: s) } }
+            if s == 0 { screen?.requestKeyFrame() }
         case .appsGet:
             DispatchQueue.global(qos: .userInitiated).async { [self] in send(record(.apps, json(AppCatalog.list())), .control) }
         case .launch:
@@ -257,15 +264,10 @@ final class Session {
             guard let j = parseJSON(p) else { return }
             DispatchQueue.main.async { [self] in displaySet(j) }
         case .simsGet:
-            simQueue.async { [self] in send(record(.sims, sims.list()), .control) }
+            simQueue.async { [self] in send(record(.sims, Sims.list()), .control) }
         case .simOpen:
             guard let j = parseJSON(p), let udid = j["udid"] as? String else { return error("SIM_OPEN: no udid") }
-            simQueue.async { [self] in send(record(.simWindow, json(sims.open(udid: udid, boot: j["boot"] as? Bool ?? false))), .control) }
-        case .simInput:
-            simQueue.async { [self] in if let e = sims.input(p) { error(e) } }
-        case .simClose:
-            guard let j = parseJSON(p), let udid = j["udid"] as? String else { return }
-            simQueue.async { [self] in sims.close(udid: udid, shutdown: j["shutdown"] as? Bool ?? false) }
+            simQueue.async { [self] in simOpen(id: j["id"] ?? NSNull(), udid: udid) }
         case .drop: error("DROP: not supported by this kwdisplay")
         case .audioIn: error("AUDIO_IN: not supported by this kwdisplay (no microphone device)")
         case .cameraIn: error("CAMERA_IN: not supported by this kwdisplay (no camera extension)")
@@ -353,6 +355,28 @@ final class Session {
 
     // MARK: apps
 
+    /// SIM_OPEN: Simulator opened with the device (it boots it), answered at
+    /// once; when Simulator already runs, the device is booted (Simulator
+    /// opens its window) and Simulator adopted (again), so that the new
+    /// window comes over. On simQueue.
+    private func simOpen(id: Any, udid: String) {
+        guard Sims.devices().contains(where: { $0.udid == udid }) else {
+            send(record(.launched, json(["id": id, "error": "no such simulator"])), .control)
+            return
+        }
+        // Running (here or elsewhere: launch arguments reach no running app):
+        // the booted device gets its window.
+        if let a = NSRunningApplication.runningApplications(withBundleIdentifier: Sims.app).first(where: { !$0.isTerminated }) {
+            if let e = Sims.boot(udid) { send(record(.launched, json(["id": id, "error": e])), .control); return }
+            queue.async { [self] in
+                if pids.contains(a.processIdentifier) { adopt(a.processIdentifier, bundle: Sims.app) }
+                launch(["id": id, "app": Sims.app, "join": true])
+            }
+        } else {
+            queue.async { [self] in launch(["id": id, "app": Sims.app, "args": ["-CurrentDeviceUDID", udid], "join": true]) }
+        }
+    }
+
     private func launch(_ j: [String: Any]) {
         let lid = j["id"] ?? NSNull()
         func fail(_ m: String) { send(record(.launched, json(["id": lid, "error": m])), .control) }
@@ -416,7 +440,7 @@ final class Session {
             let top = menubarHeight()
             let size = CGSize(width: min(f.width, b.width - 40), height: min(f.height, b.height - top - 40))
             if size != f.size { AX.setSize(w.element, size) }
-            AX.setPosition(w.element, CGPoint(x: b.minX + 20 + Double(24 * k), y: b.minY + top + 12 + Double(24 * k)))
+            AX.setPosition(w.element, CGPoint(x: b.minX + cascade.x + Double(24 * k), y: b.minY + top + cascade.y + Double(24 * k)))
             k += 1
         }
         if k > 0 { windows.stir() }

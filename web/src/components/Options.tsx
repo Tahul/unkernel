@@ -3,7 +3,7 @@
 // The Options: one control per setting (config.ts) except ?simulate and
 // ?showcase, in groups that Settings (Settings.tsx) shows in its sections:
 // MachineOptions (CPUs, memory, swap, worker thread, JIT, verbose boot,
-// kernel command line, resource machine), DistroOptions (distro, safe mode), StorageOptions (data disk),
+// kernel command line, machines), DistroOptions (distro, safe mode), StorageOptions (data disk),
 // NetworkOptions (Wisp), DisplayOptions (display, guest GL, guest Vulkan, sound) and
 // SessionOptions (suspend in the background, ask before closing); Tailscale's
 // are TailscaleSettings.tsx, on this file's controls. Reboot saves them in
@@ -27,14 +27,15 @@
 // from script (autofill, the browser tests), and the store would miss it. A
 // check box stores its data-on or data-off value, so the options keep the
 // values nextSettings() reads.
-import { useEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { AUTO_SUSPEND_CHOICES, autoSuspendLabel } from "../autosuspend.ts";
 import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, GL_DISTROS, VK_DISTROS, ZRAM_AUTO_MAX_MIB, swapDefault, swapFileMiB } from "../config.ts";
-import { formatNodes, joinNodeUrl, nodeBlocker, parseNodes, probeVolumes, splitNodeUrl, type NodeEntry, type NodeVolumeRow } from "../nodes.ts";
+import { machineColors, machineIcon, machineKindWord, useMachines } from "../machines.ts";
+import { probeVolumes, type NodeVolumeRow } from "../nodes.ts";
+import { AppGlyph } from "./icons.tsx";
 import { KwNode } from "../sdk.ts";
-import { capitalize, fmtSize } from "../format.ts";
+import { capitalize } from "../format.ts";
 import { KW } from "../kw.ts";
-import { macNodes$, setMacApps, showMacApps } from "../macapps.ts";
 import { useStore, type Options as Opts } from "../store.ts";
 import { autoFont } from "../ui.ts";
 import { chooseExitNode } from "../tailscale.ts";
@@ -264,141 +265,56 @@ export function MachineOptions() {
 				<input id="opt-append" name="append" type="text" autoCapitalize="off" autoComplete="off" spellCheck={false} placeholder={DEFAULT_CMDLINE}
 					value={o.append} onChange={onField} onKeyDown={enter} className="field h-8 px-2.5 text-[12.5px]" />
 			</Field>
-			<ResourceMachines />
+			<MachinesSummary />
 		</OptionsForm>
 	);
 }
 
 /**
- * Resource machines (node=, nodes.ts): kwnodes, each a URL, its token, how many of its cores (empty: all it has
- * free) and whether its GPU renders guest Vulkan and GL (and answers nvidia-smi) instead of this browser.
- * The token is a masked field of its own: a URL typed or pasted with #token= gives it its token.
- * The rows are this component's (a new one is blank until its URL is typed); each change is the store's node option.
- * A URL the page cannot use (nodeBlocker()) says why under its row: the boot skips it.
+ * Machines (machines.ts): a line per machine (its kind's icon, its name, its
+ * state, what this system uses of it), each opening its window, where its
+ * cores, GPU, token and volumes are set; then Add a machine.
  */
-function ResourceMachines() {
+function MachinesSummary() {
+	const st = useMachines();
 	const cfg = KW.config;
-	const o = useStore((s) => s.options);
-	const [rows, setRows] = useState<NodeEntry[]>(() => parseNodes(o.node));
-	const update = (next: NodeEntry[]) => {
-		setRows(next);
-		KW.ui!.setOption("node", formatNodes(next));
-	};
-	const edit = (i: number, part: Partial<NodeEntry>) => update(rows.map((r, j) => (j === i ? { ...r, ...part } : r)));
-	const field = "field h-8 px-2.5 text-[12.5px]";
+	const open = (id: string) => void import("./Machine.tsx").then((x) => x.openMachine(id));
+	const rows = [...(st.head ? [{ id: "head", name: st.head.name, kind: "head" as const, state: st.head.state, note: "Head" }] : []),
+		...st.list.map((m) => ({ id: m.id, name: m.name, kind: m.kind, state: m.state,
+			note: `${machineKindWord(m.kind)}${m.use.cores !== "0" || m.use.gpu ? ` · uses ${[m.use.cores === "" ? "all cores" : m.use.cores !== "0" ? `${m.use.cores} cores` : "", m.use.gpu ? "GPU" : ""].filter(Boolean).join(", ")}` : ""}` }))];
 	return (
 		<fieldset className="flex flex-col gap-1.5" aria-describedby="opt-node-note">
-			<legend className="mb-1.5 text-[11.5px] text-faint">Resource machines</legend>
-			{rows.map((r, i) => {
-				const why = r.url.trim() ? nodeBlocker(r.url.trim()) : null;
-				const { url, token } = splitNodeUrl(r.url);
-				const setUrl = (v: string) => {
-					// A pasted URL's token goes to the token field; without a token yet, the URL is kept as typed (a "#token=" in progress).
-					const typed = splitNodeUrl(v);
-					edit(i, { url: typed.token ? joinNodeUrl(typed.url, typed.token) : token ? joinNodeUrl(v, token) : v });
-				};
-				return (
-					<div key={i} className="grid grid-cols-[minmax(0,1fr)_7rem_5.5rem_auto_auto] items-center gap-x-2 gap-y-1">
-						<input id={`opt-node-${i}`} aria-label={`Resource machine ${i + 1}`} type="text" inputMode="url" autoCapitalize="off" autoComplete="off" spellCheck={false}
-							aria-invalid={!!why} aria-describedby={why ? `opt-node-why-${i}` : undefined}
-							placeholder="ws://host:7443/" value={url} onChange={(e) => setUrl(e.target.value)} onKeyDown={enter} className={field} />
-						<input id={`opt-node-token-${i}`} aria-label={`Token of resource machine ${i + 1}`} type="password" autoComplete="off" spellCheck={false}
-							placeholder="token" value={token} onChange={(e) => edit(i, { url: joinNodeUrl(url, e.target.value.trim()) })} onKeyDown={enter} className={field} />
-						<input id={`opt-node-cores-${i}`} aria-label={`Cores of resource machine ${i + 1}`} type="text" inputMode="numeric" autoComplete="off"
-							placeholder="all cores" value={r.cores} onChange={(e) => edit(i, { cores: e.target.value.replace(/\D/g, "") })} onKeyDown={enter} className={field} />
-						<label className="flex items-center gap-1.5 text-[12.5px]" title="Its GPU renders guest Vulkan and GL instead of this browser, and its nvidia-smi is the guest's (read-only)">
-							<input id={`opt-node-gpu-${i}`} type="checkbox" checked={r.gpu} onChange={(e) => edit(i, { gpu: e.target.checked })} />
-							GPU
-						</label>
-						<button type="button" className="btn btn-sm" aria-label={`Remove resource machine ${i + 1}`} onClick={() => update(rows.filter((_, j) => j !== i))}>Remove</button>
-						{why && <small id={`opt-node-why-${i}`} className="col-span-5 text-[11.5px] text-err">{why}: not used</small>}
-					</div>
-				);
-			})}
+			<legend className="mb-1.5 text-[11.5px] text-faint">Machines</legend>
+			{rows.map((r) => (
+				<button key={r.id} type="button" onClick={() => open(r.id)} className="flex items-center gap-2.5 rounded-md px-1.5 py-1 text-left font-sans text-[12.5px] hover:bg-hover">
+					<span aria-hidden="true" className="flex size-6 flex-none items-center justify-center rounded-md text-white" style={{ background: `linear-gradient(160deg, ${machineColors(r.kind, r.state).join(", ")})` }}>
+						<AppGlyph icon={machineIcon(r.kind, r.state)} size={15} />
+					</span>
+					<span className="min-w-0 flex-1 truncate">{r.name} <span className="text-faint">{r.note}</span></span>
+					<span className="text-faint">{r.state}</span>
+				</button>
+			))}
 			<div>
-				<button id="opt-node-add" type="button" className="btn btn-sm" onClick={() => setRows([...rows, { url: "", cores: "", gpu: false }])}>Add a machine</button>
+				<button id="opt-node-add" type="button" className="btn btn-sm" onClick={() => void import("./Machine.tsx").then((x) => x.openAddMachine())}>Add a machine</button>
 			</div>
-			<NodeVolumes />
-			<NodeMacApps />
 			<small id="opt-node-note" className={`text-[11.5px] ${cfg.node && cfg.nodeWhy ? "text-err" : "text-faint"}`}>
 				{cfg.node && cfg.nodeWhy ? `This boot: ${cfg.nodeWhy}.`
-					: "kwnodes (node/README.md): their cores as CPUs after these, in order (taskset runs work there), their memory as swap. GPU: the first ticked machine offering each renders guest Vulkan and GL, and its nvidia-smi is the guest's; this browser renders what none offers. A machine that does not answer within 3 s is left out of the boot. They see what runs there; each one's allow_origins must list this page."}
+					: "kwnodes (node/README.md) lend their cores, GPU, apps, volumes and Docker; each one's window sets what this system uses. They also show in the menus' Machines section."}
 			</small>
 		</fieldset>
 	);
 }
 
-/** The resource machines' volumes, as they answer now (probeVolumes()), for the guest's mounts and its data disk. */
+/** The machines' volumes, as they answer now (probeVolumes()), for the guest's mounts and its data disk. */
 export function useNodeVolumes(): NodeVolumeRow[] | null {
-	const o = useStore((s) => s.options);
+	const urls = useMachines().list.filter((m) => m.state === "online" && m.offer?.volumes).map((m) => m.url).join("\n");
 	const [rows, setRows] = useState<NodeVolumeRow[] | null>(null);
 	useEffect(() => {
 		let gone = false;
-		const nodes = parseNodes(o.node).filter((n) => n.url.trim() && !nodeBlocker(n.url.trim()));
-		void probeVolumes(nodes, KwNode.connect).then((r) => gone || setRows(r));
+		void probeVolumes(urls ? urls.split("\n").map((url) => ({ url })) : [], KwNode.connect).then((r) => gone || setRows(r));
 		return () => { gone = true; };
-	}, [o.node]);
+	}, [urls]);
 	return rows;
-}
-
-/**
- * Volumes (volumes=, voloff=; node/README.md, Volumes): each machine's, mounted in the guest at its
- * path or /mnt/NODE/NAME, each with a switch. A block volume that another guest holds says who.
- */
-function NodeVolumes() {
-	const o = useStore((s) => s.options);
-	const vols = useNodeVolumes();
-	const off = new Set(o.voloff.split(",").map((v) => v.trim()).filter(Boolean));
-	if (!vols?.length) return null;
-	const toggle = (id: string, on: boolean) => {
-		if (on) off.delete(id);
-		else off.add(id);
-		KW.ui!.setOption("voloff", [...off].join(","));
-	};
-	return (
-		<fieldset className="mt-1 flex flex-col gap-1" aria-describedby="opt-vol-note">
-			<legend className="mb-1 text-[11.5px] text-faint">
-				<label><input id="opt-volumes" type="checkbox" checked={o.volumes === "on"} onChange={(e) => KW.ui!.setOption("volumes", e.target.checked ? "on" : "off")} /> Volumes</label>
-			</legend>
-			{vols.map((v) => {
-				const id = `${v.node}:${v.name}`;
-				const data = o.datanode === id;
-				return (
-					<label key={id} className="flex items-center gap-2 text-[12.5px]">
-						<input type="checkbox" disabled={o.volumes !== "on" || data} checked={!off.has(id)} onChange={(e) => toggle(id, e.target.checked)} />
-						<span className="font-mono">{id}</span>
-						<span className="text-faint">{v.mode === "shared" ? "shared" : `block, ${fmtSize(v.size)}`} at {data ? "/data (the data disk)" : v.path || `/mnt/${v.node}/${v.name}`}{v.holder && !data ? `, in use by ${v.holder}` : ""}</span>
-					</label>
-				);
-			})}
-			<small id="opt-vol-note" className="text-[11.5px] text-faint">Shared: every guest of the machine sees the same files, changes at once. Block: an ext4 disk this guest holds alone, its reads and writes kept in this browser (a quarter of its quota) across boots.</small>
-		</fieldset>
-	);
-}
-
-/**
- * macOS apps and simulators (macapps.ts; node/DISPLAY.md): per machine that shows them, a switch
- * (applied at once, kept in this browser) and its Applications window.
- */
-function NodeMacApps() {
-	const macs = useSyncExternalStore(macNodes$.subscribe, macNodes$.get);
-	if (!macs.length) return null;
-	return (
-		<fieldset className="mt-1 flex flex-col gap-1" aria-describedby="opt-mac-note">
-			<legend className="mb-1 text-[11.5px] text-faint">macOS apps</legend>
-			{macs.map((m) => (
-				<div key={m.node} className="flex items-center gap-2 text-[12.5px]">
-					<label className="flex items-center gap-1.5">
-						<input id={`opt-mac-${m.node}`} type="checkbox" checked={m.enabled} onChange={(e) => setMacApps(m.node, e.target.checked)} />
-						<span className="font-mono">{m.node}</span>
-					</label>
-					<span className={m.state === "error" ? "text-err" : "text-faint"}>{m.state === "on" ? `on, over ${m.transport}` : m.state === "error" ? m.error : m.state}</span>
-					{m.enabled && <button type="button" className="btn btn-sm" onClick={() => showMacApps(m.node)}>Applications</button>}
-				</div>
-			))}
-			<small id="opt-mac-note" className="text-[11.5px] text-faint">Its apps and simulators as windows of this desktop, on a display of their own on the Mac; they keep running across reloads.</small>
-		</fieldset>
-	);
 }
 
 /** Distro: the image (?distro=) and safe mode (the plain image as the root). */

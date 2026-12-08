@@ -375,8 +375,8 @@ disk, its cache, the data disk), `guest/src/kwvol.c` (`kwbox vol`); the
 kernel's kwblk adds and removes disks at run time, and
 `arch/wasm/kernel/kwnotify.c` is `/proc/kw-notify`. The CLI's `--no-volumes`,
 `--volume NODE:NAME` and `--volume-cache SIZE`, the SDK's `volumes` and
-`dataVolume` options, and the page's Settings (Resource machines, Data
-disk) choose them.
+`dataVolume` options, and the page (a machine's window, Storage; Settings,
+Data disk) choose them.
 
 ## Remote execution
 
@@ -635,18 +635,34 @@ may move there, are left out of the pixels and of WINDOWS), encodes it
 with VideoToolbox (HEVC or H.264, real time, no reordering) and sends the
 window rectangles; the page (`web/src/macapps.ts`) shows each window as a
 crop of that one picture, lossless PNG tiles over still regions, and keeps
-the layout the Mac's. Input goes to the owning process (CGEventPostToPid:
-the Mac's cursor stays put), keys as physical positions (the Mac's layout
-decides the character), composed text as text. Apps launch onto the
-session's display; a session outlives its tab by `--grace` (300 s), so a
-reload finds its apps. Simulators come from baguette's server (`baguette
-serve`, started if nothing answers at KWDISPLAY_BAGUETTE_URL; not `baguette
-stream`, which traps at its start in 0.1.77), each a video stream of its
-own with touches, buttons and keys as baguette's input commands. Media go
+the layout the Mac's. Each window's outline is measured (captured alone,
+without its shadow): a rounded rectangle's radius, or for any other shape
+(a popover, Simulator's device) an alpha mask; the page clips the window
+to it and casts its own shadow along it, with no frame of its own, so a
+Mac window looks drawn by the tab and the display's black never shows.
+Title-bar accessories macOS draws as windows of their own (inside a bigger
+window of the app) are not listed: their pixels are in that window's.
+Input (`--pointer`): `pid` posts events to the owning process (the Mac's
+cursor stays put; some apps ignore such events, Simulator's device among
+them), `hid` posts them as the Mac's own input (every app as with a real
+mouse, Simulator's touches included; one pointer for the Mac, so one
+session drives it at a time), install.sh's choice for a node Mac. Keys go
+as physical positions (the Mac's layout decides the character), composed
+text as text. Apps launch onto the session's display; a session outlives
+its tab by `--grace` (300 s), so a reload finds its apps. A simulator is
+Xcode's Simulator opening the device (SIM_OPEN; SIMS lists `xcrun simctl`'s
+devices): its device-shaped window, bezel, buttons and controls are
+Simulator's own and arrive as any app's. Media go
 over WebTransport when the tab can reach UDP 7444 (`macos/kwwt`: video and
 tiles on a unidirectional stream each, audio as datagrams), else over the
 DISPLAY stream. Not done: the tab's microphone and camera into the Mac
 (they need a CoreAudio HAL plug-in and a camera extension) and file drops.
+In the page a Mac is one of the Machines (`web/src/machines.ts`): its
+applications and simulators are in the menus (search, All Applications,
+pinnable, "TextEdit on studio") and its window's Apps tab, read without a
+session (APPS_GET and SIMS_GET before HELLO); the session starts at the
+first one opened and ends a minute after its last window closed, and each
+Mac's new windows cascade from a spot of their own.
 `sudo node/macos/install.sh` installs it (after `macos/kwdisplay/build.sh`);
 `node node/macos/kwdisplay/test/client.mjs --sim` tests it on its socket,
 `test/relay.mjs URL` through kwnode.
@@ -662,7 +678,10 @@ capture to record written):
 
 The page in Chromium on the same Mac, over WebTransport: 1520 frames
 decoded in hardware without an error, TextEdit typed into from the
-browser's keyboard, the iPhone 17 Pro simulator tapped into Settings.
+browser's keyboard, TextEdit's outline measured as a 15.4-point radius
+and Simulator's iPhone 17 Pro window as a mask (no black at any corner),
+the device tapped into Settings and Simulator's Home button pressed
+(`--pointer hid`; with `pid` Simulator's device takes no touch).
 kwwt alone (`macos/kwwt/README.md`): a 100 KB record 0.7 ms on loopback,
 2.7-3.2 ms over the tailnet. VideoToolbox refuses
 PrioritizeEncodingSpeedOverQuality here, and HEVC at 2x takes 11 ms a

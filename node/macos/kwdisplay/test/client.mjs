@@ -3,9 +3,10 @@
 // kwdisplay end to end on its socket (node/DISPLAY.md): HELLO, WELCOME,
 // stream 0 decoded by ffmpeg (the last frame as PNG), APPS, TextEdit
 // LAUNCHed onto the session's display, a click and typed text read back
-// with AppleScript, a WINDOW_OP move, CURSOR, CLIPBOARD both ways, SIMS and
-// (with --sim) a booted simulator's frames and a tap. Quits only TextEdit
-// if it started it. Prints one JSON line of results; exit 1 on a failure.
+// with AppleScript, a WINDOW_OP move, CURSOR, CLIPBOARD both ways, SIMS,
+// window outlines (TextEdit's radius) and (with --sim) a booted simulator
+// opened in Simulator, its window's SHAPE. Quits only TextEdit if it
+// started it. Prints one JSON line of results; exit 1 on a failure.
 //
 //   node node/macos/kwdisplay/test/client.mjs [--socket PATH] [--png FILE] [--sim] [--scale 1|2] [--codec h264|hevc]
 
@@ -21,8 +22,8 @@ const sock = opt("--socket", `${homedir()}/Library/Application Support/kwdisplay
 const png = opt("--png", "/tmp/kwdisplay-last.png");
 const scale = Number(opt("--scale", "1"));
 const codec = opt("--codec", "h264");
-const T = { hello: 1, ping: 2, launch: 3, appsGet: 4, windowOp: 5, input: 6, clipboard: 7, quitApp: 8, keyframe: 9, simsGet: 0x0b, simOpen: 0x0c, simInput: 0x0d, simClose: 0x0e,
-	welcome: 0x40, pong: 0x41, videoConfig: 0x42, videoFrame: 0x43, tile: 0x44, windows: 0x45, apps: 0x46, launched: 0x47, appExit: 0x48, cursor: 0x49, clip: 0x4a, audio: 0x4b, sims: 0x4c, simWindow: 0x4d, error: 0x4e };
+const T = { hello: 1, ping: 2, launch: 3, appsGet: 4, windowOp: 5, input: 6, clipboard: 7, quitApp: 8, keyframe: 9, simsGet: 0x0b, simOpen: 0x0c,
+	welcome: 0x40, pong: 0x41, videoConfig: 0x42, videoFrame: 0x43, tile: 0x44, windows: 0x45, apps: 0x46, launched: 0x47, appExit: 0x48, cursor: 0x49, clip: 0x4a, audio: 0x4b, sims: 0x4c, error: 0x4e, shape: 0x4f };
 const enc = new TextEncoder(), dec = new TextDecoder();
 // Async: a blocked event loop would hold the socket's records (and their latency).
 const run = async (cmd, a, input) => {
@@ -42,13 +43,13 @@ const send = (type, payload = new Uint8Array()) => {
 const sendJson = (type, j) => send(type, enc.encode(JSON.stringify(j)));
 const f32 = (v) => { const b = Buffer.alloc(4); b.writeFloatLE(v); return b; };
 
-const got = { config: new Map(), frames: new Map(), tiles: 0, windows: [], apps: null, launched: null, cursor: 0, clip: null, sims: null, simWindow: null, errors: [], latency: [] };
+const got = { config: new Map(), frames: new Map(), tiles: 0, windows: [], apps: null, launched: null, cursor: 0, clip: null, sims: null, shapes: new Map(), errors: [], latency: [] };
 const waiters = [];
 const until = (pred, ms, what) => new Promise((res, rej) => {
 	if (pred()) return res();
-	const w = { pred, res };
+	const w = { pred, res: () => { clearTimeout(t); res(); } };
 	waiters.push(w);
-	setTimeout(() => { waiters.splice(waiters.indexOf(w), 1); rej(new Error(`timed out: ${what}`)); }, ms);
+	const t = setTimeout(() => { const i = waiters.indexOf(w); if (i >= 0) waiters.splice(i, 1); rej(new Error(`timed out: ${what}`)); }, ms);
 });
 const wake = () => { for (const w of [...waiters]) if (w.pred()) { waiters.splice(waiters.indexOf(w), 1); w.res(); } };
 
@@ -79,7 +80,7 @@ s.on("data", (d) => {
 			case T.cursor: got.cursor++; break;
 			case T.clip: got.clip = j(); break;
 			case T.sims: got.sims = j(); break;
-			case T.simWindow: got.simWindow = j(); break;
+			case T.shape: got.shapes.set(p.readUInt32LE(0), p.readUInt32LE(4)); break;
 			case T.error: got.errors.push(j().message); break;
 		}
 		wake();
@@ -175,18 +176,22 @@ try {
 
 	sendJson(T.simsGet, {});
 	await until(() => got.sims, 10000, "SIMS");
-	const booted = got.sims.find((x) => x.state === "Booted");
-	check("sims", got.sims.length > 0, { count: got.sims.length, booted: booted?.name });
+	// A booted device, else the first iPhone (SIM_OPEN boots it).
+	const ver = (x) => (x.runtime.match(/[\d.]+/)?.[0] ?? "0").split(".").reduce((a, n) => a * 100 + Number(n), 0);
+	const booted = got.sims.find((x) => x.state === "Booted") ?? got.sims.filter((x) => x.family === "iPhone").sort((a, b) => ver(b) - ver(a))[0];
+	check("sims", got.sims.length > 0, { count: got.sims.length, device: booted?.name });
 	if (args.includes("--sim") && booted) {
-		sendJson(T.simOpen, { udid: booted.udid });
-		await until(() => got.simWindow, 20000, "SIM_WINDOW");
-		const st = got.simWindow.stream;
-		await until(() => got.frames.get(st)?.length > 0, 20000, "simulator frames").then(() => check("simFrames", true, { window: got.simWindow, frames: got.frames.get(st).length, codec: got.config.get(st)?.codec }), (e) => check("simFrames", false, e.message));
-		sendJson(T.simInput, { udid: booted.udid, type: "button", button: "home" });
-		await sleep(1500);
-		check("simInputNoError", !got.errors.some((e) => /sim/i.test(e)), got.errors);
-		sendJson(T.simClose, { udid: booted.udid });
+		// Simulator's window, as any app's: device-shaped, so its outline is a SHAPE.
+		const before = got.launched;
+		sendJson(T.simOpen, { id: 2, udid: booted.udid });
+		await until(() => got.launched !== before && got.launched?.id === 2, 30000, "LAUNCHED for SIM_OPEN");
+		check("simOpen", !got.launched.error, got.launched);
+		await until(() => got.windows.some((w) => w.bundle === "com.apple.iphonesimulator" && w.kind === "normal" && w.shape !== undefined), 60000, "Simulator's window and its SHAPE").then(
+			() => { const w = got.windows.find((x) => x.bundle === "com.apple.iphonesimulator" && x.kind === "normal"); check("simWindow", got.shapes.get(w.id) === w.shape, { title: w.title, w: w.w, h: w.h, shape: w.shape }); },
+			(e) => check("simWindow", false, { error: e.message, windows: got.windows.filter((w) => /simulator/i.test(w.bundle)) }));
 	}
+	const te = got.windows.find((w) => w.bundle === "com.apple.TextEdit" && w.kind === "normal");
+	check("outline", typeof te?.radius === "number" && te.radius > 4, te?.radius);
 } catch (e) {
 	fail.push(e.message);
 } finally {

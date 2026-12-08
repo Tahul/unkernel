@@ -9,6 +9,7 @@
 //! leases it walks alive.
 
 const std = @import("std");
+const machine = @import("machine.zig");
 const proto = @import("proto.zig");
 const exec = @import("exec.zig");
 const lease = @import("lease.zig");
@@ -79,12 +80,19 @@ fn writeCores(w: *std.Io.Writer, cs: *const [lease.max_cores]exec.Stats) !void {
     try w.writeByte(']');
 }
 
-/// The STATS_REPLY's JSON: the node's totals, each active lease's frames
-/// and its cores' work.
-pub fn write(w: *std.Io.Writer, table: *lease.Table, uptime_ns: i96) !void {
+/// What the machine has now (STATS' `machine`): machine.probe() and cpuTicks().
+pub const Now = struct { m: machine.Machine, ticks: ?machine.Ticks };
+
+/// The STATS_REPLY's JSON: the machine now, the node's totals, each active
+/// lease's frames and its cores' work.
+pub fn write(w: *std.Io.Writer, table: *lease.Table, uptime_ns: i96, now: Now) !void {
     table.mutex.lockUncancelable(table.io);
     defer table.mutex.unlock(table.io);
-    try w.print("{{\"uptime_ms\":{d},\"total\":", .{@divTrunc(uptime_ns, std.time.ns_per_ms)});
+    try w.print("{{\"uptime_ms\":{d},\"machine\":{{\"cpus\":{d},\"mem_total\":{d},\"mem_available\":{d}", .{
+        @divTrunc(uptime_ns, std.time.ns_per_ms), now.m.cpus, now.m.mem_total, now.m.mem_available,
+    });
+    if (now.ticks) |t| try w.print(",\"cpu_busy\":{d},\"cpu_total\":{d}", .{ t.busy, t.total });
+    try w.writeAll("},\"total\":");
     var t = table.retired;
     var it = table.live;
     while (it) |x| : (it = x.next_live) t.merge(&x.traffic);

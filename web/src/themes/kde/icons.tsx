@@ -7,7 +7,7 @@
 // app icons the panel and Kickoff draw (AppIcon): an app's own colours as a
 // rounded square under its glyph, else the chrome's stroke icon.
 import type { CSSProperties } from "react";
-import type { AppIcon as AppIconT, AppMeta } from "../../apps/types.ts";
+import type { AppIcon as AppIconT, AppMeta, ImageIcon } from "../../apps/types.ts";
 import { AppGlyph, MetaIcon } from "../../components/icons.tsx";
 import allApps from "./assets/icons/applications-all-symbolic.svg";
 import development from "./assets/icons/applications-development-symbolic.svg";
@@ -51,7 +51,7 @@ export function BIcon({ name, size = 16, className = "" }: { name: IconName; siz
 
 /** Kickoff's category icons by launcher group (apps/index.ts GROUPS). */
 export const GROUP_ICON: Record<string, IconName> = {
-	system: "system", agents: "science", tools: "utilities", runtimes: "development", servers: "server", linux: "terminal",
+	machines: "computer", system: "system", agents: "science", tools: "utilities", runtimes: "development", servers: "server", linux: "terminal",
 	browsers: "internet", desktop: "computer", games: "games", media: "multimedia", gl: "graphics",
 };
 
@@ -71,7 +71,7 @@ export function AppIcon({ meta, size }: { meta: AppMeta; size: number }) {
 }
 
 /** An app's icon from its definition (Kickoff): its colours (a neutral grey without) under its glyph or pictogram. */
-export function DefIcon({ icon, colors, title, size }: { icon?: string | AppIconT; colors?: [string, string]; title: string; size: number }) {
+export function DefIcon({ icon, colors, title, size }: { icon?: string | AppIconT | ImageIcon; colors?: [string, string]; title: string; size: number }) {
 	const c = colors ?? ["#5d6670", "#31363b"];
 	const g = icon ?? title[0]!.toUpperCase();
 	return (

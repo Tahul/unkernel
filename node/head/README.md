@@ -181,7 +181,9 @@ and uptime (the current run's).
 One WebSocket per client. The client's first message is a text one:
 `{"op":"hello","version":1,"token":"…","client":"name"}`; the head answers
 `{"op":"hello","version":1,"name":"kwhead"}` or `{"error":"…"}` and closes.
-A browser's Origin must be in `allow_origins`.
+A browser's Origin must be in `allow_origins`. The page takes one head
+(Add a machine, a head; `head=`): its `nodes` answer lists the machines
+the page shows and boots with, each reached at its own URL.
 
 Requests are JSON text messages with an `id`; the answer has the same `id`
 and the result's fields, or `error`:

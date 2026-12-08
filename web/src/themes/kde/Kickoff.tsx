@@ -28,7 +28,7 @@
 // Shift-Tab move through the controls. A press outside closes it (not while
 // pinned), as does the panel's button.
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as RKeyboardEvent, type ReactNode } from "react";
-import { GROUPS } from "../../apps/index.ts";
+import { useGroups } from "../../apps/index.ts";
 import { isPageApp, type App, type Group } from "../../apps/types.ts";
 import { openAbout } from "../../components/About.tsx";
 import { MetaIcon } from "../../components/icons.tsx";
@@ -102,12 +102,15 @@ function Popup() {
 			run: () => { if (why) { KW.ui?.toast(`${a.title}: ${why}`); return; } close(); void launch(a); },
 		};
 	};
-	const groups = useMemo(() => GROUPS.filter((g) => g.apps.some((a) => !a.hidden)), []);
-	const all = useMemo(() => groups.flatMap((g) => g.apps.filter((a) => !a.hidden)), [groups]);
+	const live = useGroups();
+	const listed = useMemo(() => live.filter((g) => g.apps.some((a) => !a.hidden)), [live]);
+	// Categories: every group but those without one (each machine's apps, in All Applications and search).
+	const groups = useMemo(() => listed.filter((g) => g.category !== false), [listed]);
+	const all = useMemo(() => listed.flatMap((g) => g.apps.filter((a) => !a.hidden)), [listed]);
 
 	const entries: Entry[] = useMemo(() => {
 		if (q) {
-			const title = new Map(GROUPS.map((g) => [g.id, g.title]));
+			const title = new Map(live.map((g) => [g.id, g.title]));
 			return all.filter((a) => `${a.title} ${a.id} ${a.desc} ${title.get(a.group) ?? ""}`.toLowerCase().includes(q)).map(appEntry);
 		}
 		if (page === "places") {
@@ -133,7 +136,7 @@ function Popup() {
 		const list = cat === "all" ? [...all].sort((a, b) => a.title.localeCompare(b.title)) : (groups.find((g) => g.id === cat)?.apps.filter((a) => !a.hidden) ?? []);
 		return list.map(appEntry);
 		// appEntry reads stopped (in the deps).
-	}, [q, page, cat, pins, all, groups, stopped]);
+	}, [q, page, cat, pins, all, groups, live, stopped]);
 	const grid = !q && page === "apps" && cat === "fav";
 
 	// A new list: the first entry selected while searching, none otherwise (the mouse picks).

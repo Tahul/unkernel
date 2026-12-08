@@ -52,6 +52,7 @@ import { createTerminals, ctrlCInterrupts, pasteText, setTermFont, termText, TER
 import { attachWayland, waylandApi } from "./wayland.ts";
 import { appsApi, openAppWindow } from "./kwapps.ts";
 import { macApi, onNodeDisplay } from "./macapps.ts";
+import { headUses } from "./machines.ts";
 import { attachTailscale, onTailscaleEvent, tailscaleCheck, tailscaleSpec } from "./tailscale.ts";
 import { attachSerial } from "./serial.ts";
 import { attachBluetooth } from "./bluetooth.ts";
@@ -1828,8 +1829,10 @@ export function start(): void {
 		// Tailscale: its module loads while the kernel downloads (null: off, blocked, or it did not load).
 		if (cfg.tailscaleWhy) ui.hostLog(`[host] tailscale: off this boot: ${cfg.tailscaleWhy}`);
 		const tailscaleLoading = tailscaleSpec(cfg, (m) => { console.log(m); ui.hostLog(m); });
-		// The resource machines' offers, read while the kernel downloads (routeNodeGpu()).
-		const nodesFound = cfg.nodes.length ? probeNodes(cfg.nodes, KwNode.connect) : null;
+		// The resource machines' offers, read while the kernel downloads (routeNodeGpu()); a head's
+		// machines join them first (machines.ts headUses()).
+		const nodesFound = (cfg.head ? headUses(cfg).then((u) => { cfg.nodes.push(...u); }, (e: Error) => ui.hostLog(`[host] kwhead: ${redactTokens(e.message)}`)) : Promise.resolve())
+			.then(() => (cfg.nodes.length ? probeNodes(cfg.nodes, KwNode.connect) : null));
 		// The image to boot (worker mode: the worker opens it from its URL).
 		if (cfg.distroWhy) {
 			warn(cfg.distroWhy);
@@ -1876,7 +1879,8 @@ export function start(): void {
 		};
 		// The data disk on a resource machine's block volume (?datanode=NODE:NAME; node/README.md,
 		// Volumes): claimed by the SDK before the boot, instead of this browser's data disk.
-		const dataVolume = cfg.dataNode && nodesFound ? await dataNodeVolume(cfg.dataNode, await nodesFound) : undefined;
+		const found = await nodesFound;
+		const dataVolume = cfg.dataNode && found ? await dataNodeVolume(cfg.dataNode, found) : undefined;
 		if (cfg.worker) {
 			// The worker builds the data disk and the network from specs.
 			ui.check("worker", "Worker mode", "pass", cfg.workerParam ? (cfg.workerAsked ? "on (?worker=1)" : "on (default)") : `for ${cfg.cpus} CPUs (${cfg.resumeCpus ? "the suspended session's" : `?cpus=${cfg.smpParam}`})`,
@@ -1909,7 +1913,7 @@ export function start(): void {
 		// Guest GL: the guest's shells point Mesa at virgl, at the vtest link where there is no
 		// /dev/dri render node (kw-gl.sh in the base's kw layer).
 		// With a resource machine's GPU the vtest link is the node's (no GL renderer here).
-		if (nodesFound) routeNodeGpu(await nodesFound);
+		if (found) routeNodeGpu(found);
 		if (cfg.gl || cfg.glNode) cfg.cmdline += " kw.gl=1";
 		// The Wayland desktop: with kwshm the page listens for wland's relay (attachWayland()), and
 		// kw.wayland=1 has the guest start the relay at boot, which dials only when an app connects,

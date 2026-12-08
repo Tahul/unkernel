@@ -11,7 +11,7 @@
 //   as a square tile with a dark 1 px edge under its glyph (the page's app
 //   icons: apps/, components/icons.tsx), else the chrome's stroke icon.
 import type { ReactNode } from "react";
-import type { AppIcon as AppIconT, AppMeta } from "../../apps/types.ts";
+import type { AppIcon as AppIconT, AppMeta, ImageIcon } from "../../apps/types.ts";
 import { AppGlyph, MetaIcon } from "../../components/icons.tsx";
 
 /** A rectangle as path data (whole units). */
@@ -240,7 +240,7 @@ export function AppIcon({ meta, size }: { meta: AppMeta; size: number }) {
 }
 
 /** An app's or group's icon from its definition (the Start menu, Quick Launch): its colours (a neutral grey without) under its glyph. */
-export function DefIcon({ icon, colors, title, size }: { icon?: string | AppIconT; colors?: [string, string]; title: string; size: number }) {
+export function DefIcon({ icon, colors, title, size }: { icon?: string | AppIconT | ImageIcon; colors?: [string, string]; title: string; size: number }) {
 	const c = colors ?? ["#6b6b6b", "#303030"];
 	const g = icon ?? title[0]!.toUpperCase();
 	return (

@@ -6,12 +6,14 @@ import Foundation
 
 enum In: UInt8 {
     case hello = 0x01, ping, launch, appsGet, windowOp, input, clipboard, quitApp, keyframe,
-         displaySet, simsGet, simOpen, simInput, simClose, drop, audioIn, cameraIn
+         displaySet, simsGet, simOpen
+    case drop = 0x0f, audioIn, cameraIn
 }
 
 enum Out: UInt8 {
     case welcome = 0x40, pong, videoConfig, videoFrame, tile, windows, apps, launched, appExit,
-         cursor, clipboard, audio, sims, simWindow, error
+         cursor, clipboard, audio, sims
+    case error = 0x4e, shape
 }
 
 /// A record larger than this ends the stream (a broken or hostile peer).

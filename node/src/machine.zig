@@ -4,7 +4,9 @@
 //! limits (cgroup v2 cpu.max, memory.max) when it runs in a container; on
 //! macOS from sysctl (hw.memsize) and the VM statistics (what Activity
 //! Monitor shows as not used: all but app memory, wired and compressed).
-//! Read once at start, on the main thread.
+//! Read at start (main thread), and again for each STATS with the CPUs'
+//! cumulative ticks (cpuTicks()), from which a client takes the use between
+//! two of them.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -37,6 +39,41 @@ pub fn probe(io: std.Io, gpa: std.mem.Allocator) Machine {
     return m;
 }
 
+/// The CPUs' time since boot, all of them together, in ticks: busy and in
+/// all (Linux: /proc/stat's first line, busy all but idle and iowait;
+/// macOS: the host's CPU load ticks, busy all but idle). Null if unknown.
+pub const Ticks = struct { busy: u64, total: u64 };
+
+pub fn cpuTicks(io: std.Io, gpa: std.mem.Allocator) ?Ticks {
+    if (builtin.os.tag.isDarwin()) {
+        var info: [4]u32 = undefined; // user, system, idle, nice
+        var count: u32 = 4;
+        if (host_statistics(std.c.mach_host_self(), host_cpu_load_info, &info, &count) != 0) return null;
+        const total = @as(u64, info[0]) + info[1] + info[2] + info[3];
+        return .{ .busy = total - info[2], .total = total };
+    }
+    const t = readSmall(io, gpa, "/proc/stat") orelse return null;
+    defer gpa.free(t);
+    return procStat(t);
+}
+
+/// /proc/stat's `cpu  user nice system idle iowait irq softirq steal ...`.
+fn procStat(text: []const u8) ?Ticks {
+    const line = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
+    if (!std.mem.startsWith(u8, line, "cpu ")) return null;
+    var it = std.mem.tokenizeScalar(u8, line[4..], ' ');
+    var total: u64 = 0;
+    var idle: u64 = 0;
+    var i: usize = 0;
+    while (it.next()) |f| : (i += 1) {
+        if (i >= 8) break; // guest time is in user's already
+        const v = std.fmt.parseInt(u64, f, 10) catch return null;
+        total += v;
+        if (i == 3 or i == 4) idle += v;
+    }
+    return .{ .busy = total - idle, .total = total };
+}
+
 fn darwin(m: *Machine) void {
     const os = @import("os_darwin.zig");
     var total: u64 = 0;
@@ -61,6 +98,7 @@ fn vmAvailable(total: u64, page: u64, vm: *const VmStatistics64) u64 {
 }
 
 const host_vm_info64 = 4;
+const host_cpu_load_info = 3;
 /// struct vm_statistics64 (mach/vm_statistics.h).
 const VmStatistics64 = extern struct {
     free_count: u32,
@@ -89,6 +127,15 @@ const VmStatistics64 = extern struct {
     total_uncompressed_pages_in_compressor: u64,
 };
 extern "c" fn host_statistics64(host: std.c.mach_port_t, flavor: c_int, info: *VmStatistics64, count: *u32) c_int;
+extern "c" fn host_statistics(host: std.c.mach_port_t, flavor: c_int, info: *[4]u32, count: *u32) c_int;
+
+test "/proc/stat: busy is all but idle and iowait" {
+    const t = procStat("cpu  100 5 50 1000 20 3 2 0 7 0\ncpu0 1 2 3 4\n").?;
+    try std.testing.expectEqual(@as(u64, 1180), t.total);
+    try std.testing.expectEqual(@as(u64, 160), t.busy);
+    try std.testing.expect(procStat("intr 1 2 3\n") == null);
+    try std.testing.expect(procStat("cpu  x\n") == null);
+}
 
 /// A small procfs or cgroupfs file (their sizes read 0, so streamed).
 fn readSmall(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ?[]u8 {

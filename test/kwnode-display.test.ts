@@ -89,7 +89,7 @@ test("records: each kwdisplay record decodes", () => {
 test("kwmac: command lines and app names", () => {
 	assert.deepEqual(parseKwmac(["--on", "mac", "open", "-W", "Safari", "x"]), { on: "mac", cmd: "open", app: "Safari", args: ["x"], wait: true, join: false });
 	assert.deepEqual(parseKwmac(["open", "-a", "TextEdit"]), { cmd: "open", app: "TextEdit", args: [], wait: false, join: false });
-	assert.deepEqual(parseKwmac(["sim", "--boot", "iPhone 17"]), { cmd: "sim", sim: "iPhone 17", boot: true });
+	assert.deepEqual(parseKwmac(["sim", "iPhone 17"]), { cmd: "sim", sim: "iPhone 17" });
 	assert.ok("error" in parseKwmac(["frob"]));
 	const apps = [{ name: "Safari", bundle: "com.apple.Safari", path: "/Applications/Safari.app", icon: "", running: false }];
 	assert.equal(resolveApp("safari", apps), "com.apple.Safari");
@@ -169,26 +169,26 @@ test("session: HELLO, callbacks, promise methods, records split across chunks", 
 	const exited = s.exited(42);
 	p.push(jsonRec(D.appExit, { pid: 42, bundle: "com.apple.TextEdit" }));
 	await exited;
-	const sim = s.simOpen("U1", true);
+	const sim = s.simOpen("U1");
 	await tick();
-	p.push(jsonRec(D.simWindow, { udid: "U1", stream: 2, width: 402, height: 874, scale: 3, title: "iPhone" }));
-	assert.equal((await sim).stream, 2);
+	const so = JSON.parse(new TextDecoder().decode(p.written.at(-1)!.payload));
+	assert.deepEqual([p.written.at(-1)!.type, so.udid], [D.simOpen, "U1"]);
+	p.push(jsonRec(D.launched, { id: so.id, pid: 77, bundle: "com.apple.iphonesimulator" }));
+	assert.equal((await sim).pid, 77);
 	// The tab's records, byte for byte.
 	s.windowOp(9, "moveResize", { x: 1, y: 2, w: 300, h: 200 });
 	s.input([{ type: "key", usage: 0x2c, down: true, modifiers: 0 }]);
 	s.quitApp(42);
 	s.keyframe(0);
-	s.simInput("U1", { type: "touch1-down", x: 1, y: 2, width: 402, height: 874 });
 	s.clipboard({ items: [{ type: "text/plain", data: "hi" }] });
 	await tick();
-	const [op, inp, quit, kf, si, cb] = p.written.slice(-6);
+	const [op, inp, quit, kf, cb] = p.written.slice(-5);
 	assert.equal(op!.type, D.windowOp);
 	const ov = new DataView(op!.payload.buffer);
 	assert.deepEqual([ov.getUint32(0, true), op!.payload[4], ov.getFloat32(5, true), ov.getFloat32(9, true), ov.getFloat32(13, true), ov.getFloat32(17, true)], [9, 4, 1, 2, 300, 200]);
 	assert.deepEqual(decodeInput(inp!.payload), [{ type: "key", usage: 0x2c, down: true, modifiers: 0 }]);
 	assert.deepEqual([quit!.type, ...quit!.payload], [D.quitApp, 42, 0, 0, 0]);
 	assert.deepEqual([kf!.type, ...kf!.payload], [D.keyframe, 0, 0, 0, 0]);
-	assert.deepEqual(JSON.parse(new TextDecoder().decode(si!.payload)), { type: "touch1-down", x: 1, y: 2, width: 402, height: 874, udid: "U1" });
 	assert.equal(cb!.type, D.clipboard);
 	// The end rejects what waits.
 	const waiting = s.sims();

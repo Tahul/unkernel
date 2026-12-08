@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// INPUT (DISPLAY.md, Input) as CGEvents posted to one process
-// (CGEventPostToPid): the Mac's own cursor does not move and no other app
-// sees them. Pointer events go to the owner of the window under the point,
+// INPUT (DISPLAY.md, Input) as CGEvents, delivered as `Input.pointer` says:
+// `.pid` posts them to one process (CGEventPostToPid): the Mac's own cursor
+// does not move and no other app sees them, but an app that reads the real
+// input (Simulator's device takes touches only so) ignores them; `.hid`
+// posts them as the Mac's own input (the HID event tap): every app sees real
+// input, and the Mac's one pointer follows, so one session drives it at a
+// time (a node Mac: install.sh's choice). Pointer events go to the owner of the window under the point,
 // in global coordinates of the session's display, with the window's id in
 // the fields AppKit takes the event's window from; keys and text go to the
 // session's focused app. An app not frontmost is made so first (AppKit
@@ -13,6 +17,13 @@ import AppKit
 
 final class Input {
     struct Target { let pid: pid_t; let window: CGWindowID }
+    enum Pointer: String { case pid, hid }
+    /// How events reach apps (main.swift: --pointer, KWDISPLAY_POINTER).
+    nonisolated(unsafe) static var pointer: Pointer = .pid
+
+    private func deliver(_ e: CGEvent, _ pid: pid_t) {
+        if Self.pointer == .hid { e.post(tap: .cghidEventTap) } else { e.postToPid(pid) }
+    }
 
     private let src = CGEventSource(stateID: .privateState)
     private var buttons: UInt8 = 0
@@ -83,7 +94,7 @@ final class Input {
         e.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(t.window))
         e.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(t.window))
         e.flags = flags
-        e.postToPid(t.pid)
+        deliver(e, t.pid)
     }
 
     private func move(_ p: CGPoint, buttons b: UInt8) {
@@ -170,7 +181,7 @@ final class Input {
         if Keymap.isKeypad(code) || Keymap.isArrow(code) { f.insert(.maskNumericPad) }
         if Keymap.isFunction(code) { f.insert(.maskSecondaryFn) }
         e.flags = f
-        e.postToPid(pid)
+        deliver(e, pid)
     }
 
     private func setModifiers(_ mods: UInt16) {
@@ -181,7 +192,7 @@ final class Input {
             guard let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: mods & bit != 0) else { continue }
             e.type = .flagsChanged
             e.flags = flags
-            e.postToPid(pid)
+            deliver(e, pid)
         }
     }
 
@@ -198,7 +209,7 @@ final class Input {
                 guard let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down) else { continue }
                 chunk.withUnsafeBufferPointer { e.keyboardSetUnicodeString(stringLength: n, unicodeString: $0.baseAddress) }
                 e.flags = []
-                e.postToPid(pid)
+                deliver(e, pid)
             }
             i += n
         }

@@ -3,10 +3,16 @@
 // macOS apps and simulators of a resource machine as windows of the page's
 // desktop (node/DISPLAY.md, node/README.md macOS nodes): each macOS node
 // that shows apps reaches here through createKernel's onNodeDisplay
-// (boot.ts; on this thread in worker mode too) and, while its toggle is on
-// (Settings, Machine: page preference `kw.mac-apps`, applied at once, not a
-// setting), has one session (the SDK's DisplaySession), kept across reloads
-// by its id (`kw.mac-session-<node>`), so a reload resumes the Mac's apps.
+// (boot.ts; on this thread in worker mode too). Its session (the SDK's
+// DisplaySession: a virtual display on the Mac) starts on first use: one of
+// its apps or simulators opened (macOpen(), macOpenSim(): the menus, its
+// machine window, machines.ts) or the guest's kwmac; it stops once none of
+// its windows has been open for IDLE_MS (the Mac keeps its apps for the
+// session's grace). Its id is kept (`kw.mac-session-<node>`), and a Mac
+// that had windows when the page went (`kw.mac-live`) is resumed at the
+// next load, so a reload finds the Mac's apps where they were. Each Mac's
+// new windows cascade from a spot of their own (HELLO's `cascade`), so two
+// Macs' do not land on each other.
 // - The display: the workspace's size in CSS px as points, at
 //   devicePixelRatio (2 from 1.5 up, else 1); DISPLAY_SET follows the
 //   workspace 300 ms after it settles. Display origin = workspace origin.
@@ -46,12 +52,16 @@
 // - CURSOR is the CSS cursor of every Mac canvas (image-set at its scale).
 // - AUDIO: Opus through an AudioDecoder into the SDK's createAudioOut(),
 //   one per stream.
+// - Outlines (DISPLAY.md, Window outlines): no window shows the display's
+//   black around it. A window with `radius` is clipped to it (border-radius)
+//   with a shadow along it, one with `shape` by its SHAPE as a CSS mask, its
+//   shadow a drop-shadow of the mask; the WM's own frame, background and
+//   shadow are off for Mac windows (style.css), so a Mac window looks like
+//   one the page drew. Focused windows cast the deeper shadow, as on a Mac.
 // - The Applications window (id maclaunch-<node>) lists APPS with their
-//   icons and SIMS; a simulator opens (SIM_OPEN) as a WM window (id
-//   macsim-<node>-<udid>) sized to the device's points, a toolbar (Home,
-//   Lock, volume, App switcher) above its picture; pointers there are
-//   baguette touches (two pointers, or Ctrl+wheel as a pinch: touch2-*),
-//   the wheel scrolls, keys go by code; closing it sends SIM_CLOSE.
+//   icons and SIMS; a simulator opens (SIM_OPEN) in Xcode's Simulator, whose
+//   device-shaped window comes like any other (its bezel, buttons and touch
+//   handling Simulator's own).
 // - KW.mac is the tests' handle (state(), open()).
 import type { AppMeta } from "./apps/types.ts";
 import { KW } from "./kw.ts";
@@ -63,7 +73,6 @@ import {
 import { APPLE, desktop, drawnGeom, wm, wm$ } from "./wm.ts";
 
 const MAC: AppMeta = { id: "mac", title: "Mac app", glyph: "" };
-const SIM: AppMeta = { id: "macsim", title: "Simulator", glyph: "" };
 const LAUNCHER: AppMeta = { id: "maclaunch", title: "Applications", glyph: "" };
 /** Drawn in #mac-layer, undecorated (see the top). */
 const OVERLAY = new Set(["menu", "popover", "tooltip", "sheet", "menubar"]);
@@ -79,9 +88,10 @@ const safeId = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, "_");
 // ---- preferences -------------------------------------------------------------------
 
 /** The nodes whose apps are on (`kw.mac-apps`, a JSON list of names). */
-function enabledNodes(): Set<string> {
+/** The Macs that had windows when the page last changed them (resumed at load). */
+function liveNodes(): Set<string> {
 	try {
-		const v = JSON.parse(store("mac-apps") ?? "[]") as unknown;
+		const v = JSON.parse(store("mac-live") ?? "[]") as unknown;
 		return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 	} catch {
 		return new Set();
@@ -95,10 +105,13 @@ function sessionId(node: string): string {
 	return id;
 }
 
-// ---- the nodes (Settings' list) ------------------------------------------------------
+// ---- the nodes ---------------------------------------------------------------------
 
-/** A macOS node as Settings shows it. */
-export interface MacNodeInfo { node: string; enabled: boolean; state: "off" | "connecting" | "on" | "error"; transport: string; error: string }
+/** A Mac's session as its machine window shows it (machines.ts). */
+export interface MacNodeInfo { node: string; state: "off" | "connecting" | "on" | "error"; transport: string; error: string; windows: number }
+
+/** A session with no window of its own for this long stops (the Mac keeps its apps for the session's grace). */
+const IDLE_MS = 60_000;
 
 const nodes = new Map<string, MacNode>();
 const listeners = new Set<() => void>();
@@ -107,7 +120,7 @@ const changed = () => {
 	snapshot = [...nodes.values()].map((n) => n.info());
 	for (const f of listeners) f();
 };
-/** For useSyncExternalStore (Options.tsx). */
+/** The Macs' sessions, for useSyncExternalStore (machines' windows). */
 export const macNodes$ = {
 	subscribe: (f: () => void) => { listeners.add(f); return () => listeners.delete(f); },
 	get: () => snapshot,
@@ -116,65 +129,73 @@ export const macNodes$ = {
 /** createKernel's onNodeDisplay (see the top). */
 export function onNodeDisplay(d: NodeDisplay): void {
 	nodes.get(d.node)?.stop();
-	const n = new MacNode(d);
+	const n = new MacNode(d, nodes.size);
 	nodes.set(d.node, n);
-	d.onWant = () => n.start(true);
-	if (enabledNodes().has(d.node)) void n.start(false).catch(() => {});
+	d.onWant = () => n.start();
+	if (liveNodes().has(d.node)) void n.start().catch(() => {});
 	changed();
 }
 
-/** Settings' toggle: on opens the session and its Applications window, off ends it. */
-export function setMacApps(node: string, on: boolean): void {
-	const set = enabledNodes();
-	if (on) set.add(node);
-	else set.delete(node);
-	store("mac-apps", JSON.stringify([...set]));
+/** Whether `node` is a Mac this page shows apps of (its node offers DISPLAY streams). */
+export const isMacNode = (node: string): boolean => nodes.has(node);
+
+/** Opens app `app` (a bundle id or an .app path) of Mac `node` in a window of this desktop, its session first. */
+export function macOpen(node: string, app: string): void {
 	const n = nodes.get(node);
-	if (!n) return changed();
-	if (on) void n.start(true).then(() => n.showLauncher(), () => {});
-	else n.stop();
-	changed();
+	if (!n) { KW.ui?.toast(`${node}: not a Mac this page shows apps of (reboot once it is a resource machine)`); return; }
+	void n.start().then(() => n.session?.launch(app), (e: Error) => KW.ui?.toast(`${node}: ${e.message}`));
 }
 
-/** Opens node's Applications window (its session first). */
-export function showMacApps(node: string): void {
+/** Opens simulator `udid` of Mac `node` (Xcode's Simulator, as one of its apps). */
+export function macOpenSim(node: string, udid: string): void {
 	const n = nodes.get(node);
-	if (n) void n.start(true).then(() => n.showLauncher(), (e: Error) => KW.ui?.toast(`${node}: ${e.message}`));
+	if (!n) { KW.ui?.toast(`${node}: not a Mac this page shows apps of`); return; }
+	void n.start().then((s) => s.simOpen(udid), (e: Error) => KW.ui?.toast(`${node}: ${e.message}`)).catch((e: Error) => KW.ui?.toast(`${node}: ${e.message}`));
+}
+
+/** Ends Mac `node`'s session now (its apps stay on the Mac for the session's grace). */
+export function macStop(node: string): void {
+	nodes.get(node)?.stop();
+	changed();
 }
 
 class MacNode {
 	readonly d: NodeDisplay;
+	/** Its place among the Macs: where its new windows cascade from. */
+	readonly index: number;
 	session: MacSession | null = null;
 	#starting: Promise<DisplaySession> | null = null;
 	#stopped = false;
 	#retry: ReturnType<typeof setTimeout> | undefined;
 	#wait = RETRY_MS;
+	#idle: ReturnType<typeof setInterval> | undefined;
+	#emptySince = 0;
 	error = "";
 
-	constructor(d: NodeDisplay) {
+	constructor(d: NodeDisplay, index: number) {
 		this.d = d;
+		this.index = index;
 	}
 
 	info(): MacNodeInfo {
 		const s = this.session;
 		return {
-			node: this.d.node, enabled: enabledNodes().has(this.d.node), error: this.error,
+			node: this.d.node, error: this.error, windows: s?.windowCount() ?? 0,
 			state: s?.s ? "on" : this.#starting ? "connecting" : this.error ? "error" : "off", transport: s?.s.transport ?? "",
 		};
 	}
 
-	/** The session, opened if none is (`now`: also while the toggle is off: the guest asked). */
-	start(now: boolean): Promise<DisplaySession> {
+	/** The session, opened if none is. */
+	start(): Promise<DisplaySession> {
 		if (this.session) return Promise.resolve(this.session.s);
 		if (this.#starting) return this.#starting;
-		if (!now && !enabledNodes().has(this.d.node)) return Promise.reject(new Error("off"));
 		this.#stopped = false;
 		clearTimeout(this.#retry);
 		const area = wm$.get().area;
 		const width = Math.max(320, Math.round(area.w || innerWidth)), height = Math.max(240, Math.round(area.h || innerHeight - 64));
 		this.#starting = (async () => {
 			const codecs = await decodableCodecs();
-			const s = await this.d.open({ session: sessionId(this.d.node), width, height, scale: devicePixelRatio >= 1.5 ? 2 : 1, fps: 60, codecs });
+			const s = await this.d.open({ session: sessionId(this.d.node), width, height, scale: devicePixelRatio >= 1.5 ? 2 : 1, fps: 60, codecs, cascade: [20 + 64 * this.index, 12 + 40 * this.index] });
 			await s.ready;
 			return s;
 		})();
@@ -184,13 +205,14 @@ class MacNode {
 			this.error = "";
 			this.#wait = RETRY_MS;
 			this.session = new MacSession(this, s);
+			this.#watchIdle();
 			void s.closed.then((end) => {
 				this.session?.dispose();
 				this.session = null;
 				this.error = end.error ?? "";
 				changed();
-				// Lost (kwdisplay or the node went): again while the toggle is on, the same session id (resumed).
-				if (!this.#stopped && enabledNodes().has(this.d.node)) this.#again();
+				// Lost (kwdisplay or the node went) while in use: again, the same session id (resumed).
+				if (!this.#stopped) this.#again();
 			});
 			changed();
 			return s;
@@ -198,20 +220,34 @@ class MacNode {
 			this.#starting = null;
 			this.error = e.message;
 			changed();
-			if (!this.#stopped && enabledNodes().has(this.d.node)) this.#again();
 			throw e;
 		});
 	}
 
+	/** Stops the session once it has had no window for IDLE_MS; keeps `kw.mac-live` as it is. */
+	#watchIdle(): void {
+		clearInterval(this.#idle);
+		this.#emptySince = 0;
+		this.#idle = setInterval(() => {
+			const n = this.session?.windowCount() ?? 0;
+			setLive(this.d.node, n > 0);
+			if (n > 0 || this.session?.launcherOpen()) { this.#emptySince = 0; return; }
+			this.#emptySince ||= performance.now();
+			if (performance.now() - this.#emptySince >= IDLE_MS) this.stop();
+		}, 5_000);
+	}
+
 	#again(): void {
 		clearTimeout(this.#retry);
-		this.#retry = setTimeout(() => void this.start(false).catch(() => {}), this.#wait);
+		this.#retry = setTimeout(() => void this.start().catch(() => {}), this.#wait);
 		this.#wait = Math.min(this.#wait * 2, 30_000);
 	}
 
 	stop(): void {
 		this.#stopped = true;
 		clearTimeout(this.#retry);
+		clearInterval(this.#idle);
+		setLive(this.d.node, false);
 		this.session?.s.close();
 		if (wm.get(`maclaunch-${safeId(this.d.node)}`)) wm.remove(`maclaunch-${safeId(this.d.node)}`);
 	}
@@ -219,6 +255,14 @@ class MacNode {
 	showLauncher(): void {
 		this.session?.showLauncher();
 	}
+}
+
+function setLive(node: string, live: boolean): void {
+	const set = liveNodes();
+	if (set.has(node) === live) return;
+	if (live) set.add(node);
+	else set.delete(node);
+	store("mac-live", JSON.stringify([...set]));
 }
 
 /** The codecs this browser decodes, HEVC first where it does. */
@@ -348,7 +392,8 @@ class MacSession {
 	readonly wins = new Map<number, MacWin>();
 	readonly decoders = new Map<number, StreamDecoder>();
 	readonly configs = new Map<number, DisplayVideoConfig>();
-	readonly sims = new Map<string, SimWin>();
+	/** SHAPE masks by window: the serial and an object URL of the PNG. */
+	readonly shapes = new Map<number, { serial: number; url: string }>();
 	readonly audio = new Map<number, { dec: AudioDecoder; out: AudioOut }>();
 	apps: DisplayApp[] = [];
 	simList: DisplaySim[] = [];
@@ -392,6 +437,7 @@ class MacSession {
 		s.onWelcome = (w) => this.#size(w);
 		s.onWindows = (ws) => this.#windows(ws);
 		s.onVideoConfig = (c) => {
+			if (c.stream === 0) this.#dropTiles();
 			this.configs.set(c.stream, c);
 			this.#decoder(c.stream).configure(c);
 		};
@@ -430,11 +476,12 @@ class MacSession {
 		s.onAudio = (a) => this.#audio(a.stream, a.captured, a.data);
 		s.onApps = (a) => { this.apps = a; this.#renderLauncher(); };
 		s.onSims = (l) => { this.simList = l; this.#renderLauncher(); };
-		s.onSimWindow = (w) => {
-			if ("error" in w) return KW.ui?.toast(`${this.node}: simulator: ${w.error}`);
-			const old = this.sims.get(w.udid);
-			if (old) old.update(w);
-			else this.sims.set(w.udid, new SimWin(this, w));
+		s.onShape = (sh) => {
+			const old = this.shapes.get(sh.window);
+			if (old) URL.revokeObjectURL(old.url);
+			this.shapes.set(sh.window, { serial: sh.serial, url: URL.createObjectURL(new Blob([sh.png as Uint8Array<ArrayBuffer>], { type: "image/png" })) });
+			const w = this.wins.get(sh.window);
+			if (w) this.#outline(w);
 		};
 		s.onLaunched = (l) => { if ("error" in l && l.error !== "running elsewhere") KW.ui?.toast(`${this.node}: ${l.error}`); };
 		s.onError = (m) => KW.ui?.toast(`${this.node}: ${m}`);
@@ -462,6 +509,11 @@ class MacSession {
 		}
 	}
 
+	#dropTiles(): void {
+		for (const t of this.#tiles) t.bitmap.close();
+		this.#tiles = [];
+	}
+
 	#decoder(stream: number): StreamDecoder {
 		let d = this.decoders.get(stream);
 		if (!d) {
@@ -473,7 +525,6 @@ class MacSession {
 
 	#frame(stream: number, f: VideoFrame): void {
 		if (stream !== 0) {
-			for (const sim of this.sims.values()) if (sim.stream === stream) sim.draw(f);
 			f.close();
 			return;
 		}
@@ -484,6 +535,8 @@ class MacSession {
 		if (this.surface.width !== f.displayWidth || this.surface.height !== f.displayHeight) {
 			this.surface.width = f.displayWidth;
 			this.surface.height = f.displayHeight;
+			// The display changed size: tiles of the old picture (its coordinates) go.
+			this.#dropTiles();
 		}
 		this.sctx.drawImage(f, 0, 0);
 		f.close();
@@ -540,6 +593,7 @@ class MacSession {
 				}
 				const moved = !near(w.mac, m);
 				w.mac = m;
+				this.#outline(w);
 				if (w.wmId) {
 					const win = wm.get(w.wmId);
 					if (win) {
@@ -556,6 +610,8 @@ class MacSession {
 			for (const [id, w] of this.wins) {
 				if (seen.has(id)) continue;
 				this.wins.delete(id);
+				const sh = this.shapes.get(id);
+				if (sh) { URL.revokeObjectURL(sh.url); this.shapes.delete(id); }
 				if (w.wmId) { if (wm.get(w.wmId)) wm.remove(w.wmId); }
 				else w.el.remove();
 			}
@@ -572,6 +628,20 @@ class MacSession {
 		this.#schedule();
 	}
 
+	/** Window `w`'s outline (see the top): a radius, a mask, or square while not measured. */
+	#outline(w: MacWin): void {
+		const el = w.el, m = w.mac, sh = m.shape !== undefined ? this.shapes.get(m.id) : undefined;
+		const mask = sh && sh.serial === m.shape ? `url("${sh.url}")` : "";
+		if (el.dataset.mask !== mask) {
+			el.dataset.mask = mask;
+			el.style.maskImage = mask;
+			el.style.maskSize = mask ? "100% 100%" : "";
+			if (mask) el.dataset.shape = ""; else delete el.dataset.shape;
+		}
+		const r = !mask && m.radius ? `${m.radius}px` : "";
+		if (el.style.borderRadius !== r) el.style.borderRadius = r;
+	}
+
 	#meta(m: DisplayWindow): AppMeta {
 		const icon = this.apps.find((a) => a.bundle === m.bundle)?.icon;
 		return { ...MAC, title: m.app || MAC.title, ...(icon ? { glyph: { src: `data:image/png;base64,${icon}` } } : {}) };
@@ -585,6 +655,7 @@ class MacSession {
 		el.append(canvas);
 		const w: MacWin = { mac: m, wmId: null, el, canvas, ctx: canvas.getContext("2d", { alpha: false, desynchronized: true })!, sent: null, painted: false };
 		this.#pointer(w);
+		this.#outline(w);
 		if (OVERLAY.has(m.kind)) {
 			el.className = `mac-pop pointer-events-auto absolute overflow-hidden`;
 			el.dataset.kind = m.kind;
@@ -982,10 +1053,21 @@ class MacSession {
 			st.className = "text-[11px] text-faint";
 			st.textContent = sim.state;
 			b.append(st);
-			b.addEventListener("click", () => void this.s.simOpen(sim.udid, sim.state !== "Booted").catch((e: Error) => KW.ui?.toast(`${sim.name}: ${e.message}`)));
+			b.addEventListener("click", () => void this.s.simOpen(sim.udid).catch((e: Error) => KW.ui?.toast(`${sim.name}: ${e.message}`)));
 			list.append(b);
 		}
 		el.append(list);
+	}
+
+	/** Its windows the WM shows (not menus, the menu bar or tooltips). */
+	windowCount(): number {
+		let n = 0;
+		for (const w of this.wins.values()) if (w.wmId) n++;
+		return n;
+	}
+
+	launcherOpen(): boolean {
+		return !!wm.get(`maclaunch-${safeId(this.node)}`);
 	}
 
 	/** LAUNCH; an app running elsewhere on the Mac moves here if the user says so. */
@@ -1011,8 +1093,8 @@ class MacSession {
 		this.#applying = true;
 		for (const w of this.wins.values()) if (w.wmId && wm.get(w.wmId)) wm.remove(w.wmId);
 		this.wins.clear();
-		for (const s of this.sims.values()) s.remove();
-		this.sims.clear();
+		for (const sh of this.shapes.values()) URL.revokeObjectURL(sh.url);
+		this.shapes.clear();
 		for (const d of this.decoders.values()) d.close();
 		for (const a of this.audio.values()) { if (a.dec.state !== "closed") a.dec.close(); void a.out.close(); }
 		for (const t of this.#tiles) t.bitmap.close();
@@ -1035,7 +1117,7 @@ class MacSession {
 				};
 			}),
 			order: [...wm$.get().order].reverse().filter((id) => id.startsWith(`mac-${safeId(this.node)}-`)),
-			sims: [...this.sims.keys()], apps: this.apps.length, cursor: this.cursorCss,
+			apps: this.apps.length, cursor: this.cursorCss,
 		};
 	}
 }
@@ -1065,184 +1147,12 @@ function clipboardItems(dt: DataTransfer | null): { type: string; data: string; 
 /** What went to the host's clipboard (types), for tests. */
 const hostClipboardLog: string[] = [];
 
-// ---- a simulator -------------------------------------------------------------------
-
-/** baguette's buttons on the toolbar (its `input` protocol's names). */
-const SIM_BUTTONS: [string, string][] = [["home", "Home"], ["lock", "Lock"], ["volume-up", "Volume up"], ["volume-down", "Volume down"], ["app-switcher", "App switcher"]];
-const SIM_BAR_H = 34, SIM_TITLE_H = 34, SIM_MARGIN = 32;
-
-class SimWin {
-	readonly m: MacSession;
-	udid: string;
-	stream: number;
-	width: number;
-	height: number;
-	readonly id: string;
-	readonly el: HTMLElement;
-	readonly canvas: HTMLCanvasElement;
-	readonly ctx: CanvasRenderingContext2D;
-	readonly sink: HTMLTextAreaElement;
-	#touches = new Map<number, [number, number]>();
-	#two = false;
-	#pinch: { spread: number; x: number; y: number; t: ReturnType<typeof setTimeout> | undefined } | null = null;
-	frames = 0;
-	readonly sent: Record<string, unknown>[] = [];
-
-	constructor(m: MacSession, w: { udid: string; stream: number; width: number; height: number; scale: number; title: string }) {
-		this.m = m;
-		this.udid = w.udid;
-		this.stream = w.stream;
-		this.width = w.width;
-		this.height = w.height;
-		this.id = `macsim-${safeId(m.node)}-${safeId(w.udid)}`;
-		this.el = document.createElement("div");
-		this.el.className = "mac-sim absolute inset-0 flex flex-col bg-black";
-		const bar = document.createElement("div");
-		bar.className = "flex flex-none items-center gap-1 px-2 text-[11.5px]";
-		bar.style.height = `${SIM_BAR_H}px`;
-		for (const [button, label] of SIM_BUTTONS) {
-			const b = document.createElement("button");
-			b.type = "button";
-			b.className = "btn btn-sm";
-			b.textContent = label;
-			b.dataset.button = button;
-			b.addEventListener("click", () => this.#send({ type: "button", button }));
-			bar.append(b);
-		}
-		this.canvas = document.createElement("canvas");
-		this.canvas.className = "min-h-0 w-full flex-1 touch-none object-contain";
-		this.ctx = this.canvas.getContext("2d", { alpha: false })!;
-		this.sink = document.createElement("textarea");
-		this.sink.className = "mac-sink";
-		this.sink.setAttribute("aria-label", `Keyboard of ${w.title}`);
-		this.el.append(bar, this.canvas, this.sink);
-		this.#input();
-		const a = wm$.get().area;
-		const ah = (a.h || innerHeight - 64) - 2 * SIM_MARGIN - SIM_TITLE_H - SIM_BAR_H;
-		const k = Math.min(1, ah / w.height, ((a.w || innerWidth) - 2 * SIM_MARGIN) / w.width);
-		const ww = Math.max(200, Math.round(w.width * k)), hh = Math.round(w.height * k) + SIM_TITLE_H + SIM_BAR_H;
-		wm.open({
-			id: this.id, appId: SIM.id, meta: SIM, title: `${w.title} (${m.node})`, content: this.el, dockId: `dock-${this.id}`,
-			x: Math.max(0, Math.round(((a.w || innerWidth) - ww) / 2)), y: Math.max(0, Math.round(((a.h || innerHeight) - hh) / 2)), w: ww, h: hh, minW: 160, minH: 200,
-			onClose: () => { m.s.simClose(this.udid); this.remove(); return false; },
-			onFocus: () => requestAnimationFrame(() => this.sink.focus({ preventScroll: true })),
-		});
-	}
-
-	update(w: { stream: number; width: number; height: number; title: string }): void {
-		this.stream = w.stream;
-		this.width = w.width;
-		this.height = w.height;
-		wm.update(this.id, { title: `${w.title} (${this.m.node})` });
-	}
-
-	draw(f: VideoFrame): void {
-		if (this.canvas.width !== f.displayWidth || this.canvas.height !== f.displayHeight) {
-			this.canvas.width = f.displayWidth;
-			this.canvas.height = f.displayHeight;
-		}
-		this.ctx.drawImage(f, 0, 0);
-		this.frames++;
-	}
-
-	#send(cmd: Record<string, unknown>): void {
-		this.sent.push(cmd);
-		if (this.sent.length > 50) this.sent.shift();
-		this.m.s.simInput(this.udid, cmd);
-	}
-
-	/** A pointer in the device's points (the picture letterboxed in the canvas). */
-	#at(e: { clientX: number; clientY: number }): [number, number] {
-		const r = this.canvas.getBoundingClientRect(), k = Math.min(r.width / this.width, r.height / this.height) || 1;
-		const x = (e.clientX - r.left - (r.width - this.width * k) / 2) / k, y = (e.clientY - r.top - (r.height - this.height * k) / 2) / k;
-		return [Math.max(0, Math.min(this.width, x)), Math.max(0, Math.min(this.height, y))];
-	}
-
-	#input(): void {
-		const c = this.canvas, size = () => ({ width: this.width, height: this.height });
-		const touch = (phase: "down" | "move" | "up") => {
-			const pts = [...this.#touches.values()];
-			if (pts.length >= 2 || (this.#two && phase === "up")) {
-				const [a, b] = pts.length >= 2 ? pts : [pts[0] ?? [0, 0], pts[0] ?? [0, 0]];
-				this.#send({ type: `touch2-${phase}`, x1: a![0], y1: a![1], x2: b![0], y2: b![1], ...size() });
-			} else if (pts[0]) this.#send({ type: `touch1-${phase}`, x: pts[0][0], y: pts[0][1], ...size() });
-		};
-		c.addEventListener("pointerdown", (e) => {
-			e.preventDefault();
-			c.setPointerCapture(e.pointerId);
-			this.sink.focus({ preventScroll: true });
-			if (e.button !== 0) return;
-			const was = this.#touches.size;
-			this.#touches.set(e.pointerId, this.#at(e));
-			if (was === 1) {
-				// A second finger: the first one's touch ends, a two-finger touch begins.
-				const [p] = [...this.#touches.values()];
-				this.#send({ type: "touch1-up", x: p![0], y: p![1], ...size() });
-				this.#two = true;
-			}
-			if (this.#touches.size <= 2) touch("down");
-		});
-		c.addEventListener("pointermove", (e) => {
-			if (!this.#touches.has(e.pointerId)) return;
-			this.#touches.set(e.pointerId, this.#at(e));
-			touch("move");
-		});
-		const up = (e: PointerEvent) => {
-			if (!this.#touches.has(e.pointerId)) return;
-			this.#touches.set(e.pointerId, this.#at(e));
-			touch("up");
-			this.#touches.delete(e.pointerId);
-			if (!this.#touches.size) this.#two = false;
-		};
-		c.addEventListener("pointerup", up);
-		c.addEventListener("pointercancel", up);
-		c.addEventListener("contextmenu", (e) => e.preventDefault());
-		c.addEventListener("wheel", (e) => {
-			e.preventDefault();
-			const [x, y] = this.#at(e);
-			if (!e.ctrlKey) return this.#send({ type: "scroll", deltaX: e.deltaX, deltaY: e.deltaY });
-			// Ctrl+wheel (a trackpad's pinch): two fingers about the pointer, apart as the pinch says.
-			const p = this.#pinch;
-			const pts = (s: number, cx: number, cy: number) => ({ x1: cx - s / 2, y1: cy, x2: cx + s / 2, y2: cy, ...size() });
-			if (!p) {
-				this.#pinch = { spread: 100, x, y, t: undefined };
-				this.#send({ type: "touch2-down", ...pts(100, x, y) });
-			}
-			const q = this.#pinch!;
-			q.spread = Math.max(20, Math.min(Math.min(this.width, this.height), q.spread - e.deltaY * 2));
-			this.#send({ type: "touch2-move", ...pts(q.spread, q.x, q.y) });
-			clearTimeout(q.t);
-			q.t = setTimeout(() => {
-				this.#send({ type: "touch2-up", ...pts(q.spread, q.x, q.y) });
-				this.#pinch = null;
-			}, QUIET_MS);
-		}, { passive: false });
-		const s = this.sink;
-		let composing = false;
-		s.addEventListener("compositionstart", () => { composing = true; });
-		s.addEventListener("compositionend", (e) => { composing = false; if (e.data) this.#send({ type: "type", text: e.data }); s.value = ""; });
-		s.addEventListener("keydown", (e) => {
-			if (composing || e.isComposing || e.keyCode === 229 || MODIFIER_CODES.has(e.code) || !hidUsage(e.code)) return;
-			e.preventDefault();
-			e.stopPropagation();
-			const modifiers = [e.shiftKey && "shift", e.ctrlKey && "control", e.altKey && "option", e.metaKey && "command"].filter(Boolean);
-			this.#send({ type: "key", code: e.code, ...(modifiers.length ? { modifiers } : {}) });
-		});
-	}
-
-	remove(): void {
-		this.m.sims.delete(this.udid);
-		if (wm.get(this.id)) wm.remove(this.id);
-	}
-}
-
 /** KW.mac, for tests: the sessions' state, and the actions Settings has. */
 export const macApi = {
 	nodes: () => macNodes$.get(),
 	state: () => [...nodes.values()].map((n) => n.session?.state() ?? { node: n.d.node, off: true }),
-	sims: () => [...nodes.values()].flatMap((n) => [...(n.session?.sims.values() ?? [])].map((s) => ({ udid: s.udid, id: s.id, frames: s.frames, sent: s.sent }))),
+	simOpen: (node: string, udid: string) => nodes.get(node)?.start().then((s) => s.simOpen(udid)),
 	clipboard: () => [...hostClipboardLog],
-	enable: setMacApps,
-	show: showMacApps,
-	launch: (node: string, app: string) => nodes.get(node)?.session?.launch(app),
+	stop: macStop,
+	launch: (node: string, app: string) => nodes.get(node)?.start().then(() => nodes.get(node)?.session?.launch(app)),
 };

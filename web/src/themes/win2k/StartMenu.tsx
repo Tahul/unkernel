@@ -30,7 +30,7 @@
 // pins.ts); on a folder (Add to or Remove from Quick Launch). A press
 // outside closes it, as does the Start button.
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as RKeyboardEvent, type ReactNode } from "react";
-import { GROUPS } from "../../apps/index.ts";
+import { useGroups } from "../../apps/index.ts";
 import { isPageApp, type App, type Group } from "../../apps/types.ts";
 import { openAbout } from "../../components/About.tsx";
 import { installNote } from "../../components/Dock.tsx";
@@ -127,8 +127,10 @@ function Panels({ onRun }: { onRun: () => void }) {
 			run: () => void launch(a),
 		};
 	};
-	const groups = useMemo(() => GROUPS.filter((g) => g.apps.some((a) => !a.hidden)), []);
-	const all = useMemo(() => groups.flatMap((g) => g.apps.filter((a) => !a.hidden)), [groups]);
+	const live = useGroups();
+	const listed = useMemo(() => live.filter((g) => g.apps.some((a) => !a.hidden)), [live]);
+	const groups = useMemo(() => listed.filter((g) => g.category !== false), [listed]);
+	const all = useMemo(() => listed.flatMap((g) => g.apps.filter((a) => !a.hidden)), [listed]);
 	const folder = (g: Group): Entry => ({
 		key: `g-${g.id}`, label: g.title, tip: g.desc, icon: <Glyph name="folder" size={16} />, pins: { group: g },
 		sub: () => g.apps.filter((a) => !a.hidden).map(appEntry),
@@ -155,7 +157,7 @@ function Panels({ onRun }: { onRun: () => void }) {
 	const q = query.trim().toLowerCase();
 	const results = (): Entry[] => {
 		if (!q) return [];
-		const title = new Map(GROUPS.map((g) => [g.id, g.title]));
+		const title = new Map(live.map((g) => [g.id, g.title]));
 		return all.filter((a) => `${a.title} ${a.id} ${a.desc} ${title.get(a.group) ?? ""}`.toLowerCase().includes(q)).map(appEntry);
 	};
 	const ui = KW.ui;

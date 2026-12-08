@@ -84,3 +84,22 @@ export async function execOnNode(node: KwNode, argv: string[], cwd: string): Pro
 		s.close();
 	}
 }
+
+/** Runs `argv` on the node (no stdin) and gives its output, decoded, and how it ended. */
+export async function execOutput(node: KwNode, argv: string[], o: { cwd?: string; env?: Record<string, string> } = {}): Promise<{ end: ExecEnd; stdout: string; stderr: string }> {
+	const s = await node.openStream("exec", execRequest({ argv, env: { PATH: EXEC_PATH, ...o.env }, cwd: o.cwd ?? "/kw" }));
+	try {
+		await s.writable.getWriter().write(execMessage(EXEC_EOF));
+		const out: Uint8Array[] = [], err: Uint8Array[] = [];
+		const end = await readExec(s.readable, { stdout: (b) => out.push(b.slice()), stderr: (b) => err.push(b.slice()) });
+		const text = (parts: Uint8Array[]) => {
+			const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+			let o = 0;
+			for (const p of parts) { all.set(p, o); o += p.length; }
+			return new TextDecoder().decode(all);
+		};
+		return { end, stdout: text(out), stderr: text(err) };
+	} finally {
+		s.close();
+	}
+}

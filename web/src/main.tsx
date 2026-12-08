@@ -47,6 +47,8 @@ await initTheme();
 // Rendered at once (it replaces index.html's splash), so boot.ts finds the terminal's element.
 flushSync(() => createRoot(document.getElementById("root")!).render(<App />));
 initDrop();
+// The machines (machines.ts): found and in the menus from the start, whatever the boot does.
+void import("./machines.ts").then((m) => m.startMachines());
 
 async function preflight(): Promise<boolean> {
 	ui.stage("preflight", "active");

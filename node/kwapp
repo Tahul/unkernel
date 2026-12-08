@@ -6,10 +6,19 @@ stream its screen, encoded by NVENC, on stdout (node/README.md, Native GPU
 apps, documents the framing and the input lines it reads on stdin).
 
 usage: kwapp [--size WxH] [--fps N] [--codec h264|hevc] [--bitrate MBIT] [--] CMD [ARGS...]
+       kwapp --list
+
+--list prints this machine's graphical programs as JSON, for the page's
+machine windows: [{"id", "name", "exec": [argv], "icon": data URL or ""}],
+from the desktop entries in /usr/share/applications and
+/usr/local/share/applications (not NoDisplay, Hidden or Terminal ones),
+each icon its theme's (hicolor) or pixmaps' PNG or SVG.
 """
 
 import argparse
 import base64
+import glob
+import shlex
 import json
 import os
 import signal
@@ -19,8 +28,63 @@ import sys
 import threading
 import time
 
-from Xlib import X, XK, display, error
-from Xlib.ext import xtest
+
+
+def desktop_apps():
+    """The desktop entries' programs (see --list above)."""
+    apps = {}
+    for d in ("/usr/share/applications", "/usr/local/share/applications"):
+        for path in sorted(glob.glob(os.path.join(d, "*.desktop"))):
+            e, section = {}, None
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line.startswith("["):
+                            section = line
+                        elif section == "[Desktop Entry]" and "=" in line and not line.startswith("#"):
+                            k, v = line.split("=", 1)
+                            e.setdefault(k.strip(), v.strip())
+            except OSError:
+                continue
+            if e.get("Type") != "Application" or e.get("NoDisplay") == "true" or e.get("Hidden") == "true" or e.get("Terminal") == "true":
+                continue
+            try:
+                argv = [a for a in shlex.split(e.get("Exec", "")) if not (len(a) == 2 and a[0] == "%")]
+            except ValueError:
+                continue
+            if not argv or not e.get("Name"):
+                continue
+            aid = os.path.basename(path)[:-len(".desktop")]
+            apps[aid] = {"id": aid, "name": e["Name"], "exec": argv, "icon": icon_url(e.get("Icon", ""))}
+    return sorted(apps.values(), key=lambda a: a["name"].lower())
+
+
+def icon_url(name):
+    """An icon name or path as a data: URL ("" if none is found or it is too big)."""
+    if not name:
+        return ""
+    paths = [name] if name.startswith("/") else [
+        f"/usr/share/icons/hicolor/{s}/apps/{name}.{x}" for s in ("128x128", "256x256", "64x64", "48x48", "scalable") for x in ("png", "svg")
+    ] + [f"/usr/share/pixmaps/{name}.{x}" for x in ("png", "svg")]
+    for p in paths:
+        try:
+            with open(p, "rb") as f:
+                data = f.read(256 << 10)
+        except OSError:
+            continue
+        mime = "image/svg+xml" if p.endswith(".svg") else "image/png" if p.endswith(".png") else ""
+        if mime and len(data) < 256 << 10:
+            return f"data:{mime};base64," + base64.b64encode(data).decode()
+    return ""
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--list"]:
+    print(json.dumps(desktop_apps()))
+    sys.exit(0)
+
+from Xlib import X, XK, display, error  # noqa: E402 (not needed by --list)
+from Xlib.ext import xtest  # noqa: E402
 
 CONFIG, FRAME, PONG = 1, 2, 3
 

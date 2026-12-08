@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// A session with a macOS node's kwdisplay (node/DISPLAY.md): its apps and
-// simulators on a virtual display of the Mac, streamed as video, on a
+// A session with a macOS node's kwdisplay (node/DISPLAY.md): its apps (and
+// simulators, in Simulator) on a virtual display of the Mac, streamed as video, on a
 // DISPLAY stream (OPEN kind 8, OFFER bit 12). openDisplay() writes HELLO,
 // parses kwdisplay's records into the session's callbacks and promises,
 // and has a method per record of the tab's. The record codec
@@ -31,10 +31,10 @@ export const DISPLAY_VERSION = 1;
 /** Record types, tab to kwdisplay (DISPLAY.md). */
 export const D = {
 	hello: 0x01, ping: 0x02, launch: 0x03, appsGet: 0x04, windowOp: 0x05, input: 0x06, clipboard: 0x07, quitApp: 0x08,
-	keyframe: 0x09, displaySet: 0x0a, simsGet: 0x0b, simOpen: 0x0c, simInput: 0x0d, simClose: 0x0e, drop: 0x0f, audioIn: 0x10, cameraIn: 0x11,
+	keyframe: 0x09, displaySet: 0x0a, simsGet: 0x0b, simOpen: 0x0c, drop: 0x0f, audioIn: 0x10, cameraIn: 0x11,
 	// kwdisplay to tab
 	welcome: 0x40, pong: 0x41, videoConfig: 0x42, videoFrame: 0x43, tile: 0x44, windows: 0x45, apps: 0x46, launched: 0x47,
-	appExit: 0x48, cursor: 0x49, clipboardOut: 0x4a, audio: 0x4b, sims: 0x4c, simWindow: 0x4d, error: 0x4e,
+	appExit: 0x48, cursor: 0x49, clipboardOut: 0x4a, audio: 0x4b, sims: 0x4c, error: 0x4e, shape: 0x4f,
 } as const;
 
 /** WINDOW_OP's ops. */
@@ -63,6 +63,8 @@ export interface DisplayOptions {
 	lossless?: boolean;
 	/** AUDIO records; default true. */
 	audio?: boolean;
+	/** Where the Mac cascades this session's new windows from (points; DISPLAY.md HELLO), so several Macs' do not land on each other. */
+	cascade?: [number, number];
 	/** Use WebTransport where it can (default true). */
 	webtransport?: boolean;
 	/** The node's host, as this side reached kwnode (WebTransport goes there); without it, no WebTransport. */
@@ -98,6 +100,16 @@ export interface DisplayWindow {
 	parent?: number;
 	focused: boolean;
 	minimized: boolean;
+	/** Its outline once measured (DISPLAY.md, Window outlines): corners' radius in points, or its SHAPE's serial. */
+	radius?: number;
+	shape?: number;
+}
+
+/** A window's outline as an alpha mask (SHAPE): PNG, the window's size in pixels. */
+export interface DisplayShape {
+	window: number;
+	serial: number;
+	png: Uint8Array;
 }
 
 export interface DisplayVideoConfig {
@@ -156,7 +168,6 @@ export interface DisplaySim {
 	state: string;
 }
 
-export type DisplaySimWindow = { udid: string; stream: number; width: number; height: number; scale: number; title: string } | { udid: string; error: string };
 
 export type DisplayLaunched = { id: string; pid: number; bundle: string } | { id: string; error: string };
 
@@ -185,7 +196,7 @@ export type DisplayRecord =
 	| { type: "clipboard"; clipboard: DisplayClipboard }
 	| { type: "audio"; audio: DisplayAudio }
 	| { type: "sims"; sims: DisplaySim[] }
-	| { type: "simWindow"; simWindow: DisplaySimWindow }
+	| { type: "shape"; shape: DisplayShape }
 	| { type: "error"; message: string }
 	| { type: "unknown"; code: number };
 
@@ -275,7 +286,7 @@ export function decodeRecord(type: number, p: Uint8Array): DisplayRecord {
 		case D.clipboardOut: return { type: "clipboard", clipboard: j<DisplayClipboard>() };
 		case D.audio: return { type: "audio", audio: { stream: v.getUint32(0, true), captured: v.getFloat64(4, true), data: p.subarray(12) } };
 		case D.sims: return { type: "sims", sims: j<DisplaySim[]>() };
-		case D.simWindow: return { type: "simWindow", simWindow: j<DisplaySimWindow>() };
+		case D.shape: return { type: "shape", shape: { window: v.getUint32(0, true), serial: v.getUint32(4, true), png: p.subarray(8) } };
 		case D.error: return { type: "error", message: j<{ message: string }>().message };
 		default: return { type: "unknown", code: type };
 	}
@@ -327,7 +338,8 @@ export interface DisplaySession {
 	onLaunched?: (l: DisplayLaunched) => void;
 	onAppExit?: (e: { pid: number; bundle: string }) => void;
 	onSims?: (s: DisplaySim[]) => void;
-	onSimWindow?: (w: DisplaySimWindow) => void;
+	/** A window's outline mask (WINDOWS names its serial). */
+	onShape?: (s: DisplayShape) => void;
 	onError?: (message: string) => void;
 	/** The transport changed (WebTransport up, or gone). */
 	onTransport?: (t: "stream" | "webtransport") => void;
@@ -346,11 +358,8 @@ export interface DisplaySession {
 	setDisplay(d: { width?: number; height?: number; scale?: number; fps?: number; bitrate?: number }): void;
 	/** SIMS_GET; resolves at the next SIMS. */
 	sims(): Promise<DisplaySim[]>;
-	/** SIM_OPEN; resolves at its SIM_WINDOW (rejects with its error). */
-	simOpen(udid: string, boot?: boolean): Promise<Extract<DisplaySimWindow, { stream: number }>>;
-	/** SIM_INPUT: one baguette `input` command (in the device's points). */
-	simInput(udid: string, command: Record<string, unknown>): void;
-	simClose(udid: string, shutdown?: boolean): void;
+	/** SIM_OPEN: the device booted and shown in Simulator, a window like any app's; resolves at its LAUNCHED (Simulator's). */
+	simOpen(udid: string): Promise<{ pid: number; bundle: string }>;
 	drop(x: number, y: number, paths: string[]): void;
 	audioIn(captured: number, packet: Uint8Array): void;
 	cameraIn(key: boolean, captured: number, accessUnit: Uint8Array): void;
@@ -367,6 +376,35 @@ export async function openDisplay(node: KwNode, opts: DisplayOptions): Promise<D
 	return startDisplay(stream, opts);
 }
 
+/**
+ * A Mac's apps and simulators without a session (DISPLAY.md, The session:
+ * APPS_GET and SIMS_GET before HELLO make no display): for menus. The
+ * stream closes after both answers.
+ */
+export async function displayLists(node: KwNode): Promise<{ apps: DisplayApp[]; sims: DisplaySim[] }> {
+	const stream = await node.openStream("display");
+	const w = stream.writable.getWriter();
+	try {
+		await w.write(encodeRecord(D.appsGet));
+		await w.write(encodeRecord(D.simsGet));
+		const q = new ByteQueue();
+		let apps: DisplayApp[] | undefined, sims: DisplaySim[] | undefined;
+		for await (const chunk of stream.readable as unknown as AsyncIterable<Uint8Array>) {
+			q.push(chunk);
+			for (let r = q.record(false); r; r = q.record(false)) {
+				const x = decodeRecord(r.type, r.payload);
+				if (x.type === "apps") apps = x.apps;
+				else if (x.type === "sims") sims = x.sims;
+				else if (x.type === "error") throw new Error(x.message);
+			}
+			if (apps && sims) return { apps, sims };
+		}
+		throw new Error("the display stream ended before its lists");
+	} finally {
+		stream.close();
+	}
+}
+
 /** @internal The session on a stream (openDisplay(); tests give their own). */
 export function startDisplay(stream: KwNodeStream, opts: DisplayOptions): DisplaySession {
 	const id = opts.session ?? globalThis.crypto.randomUUID();
@@ -377,7 +415,6 @@ export function startDisplay(stream: KwNodeStream, opts: DisplayOptions): Displa
 	};
 	let launchSeq = 0;
 	const launches = new Map<string, { resolve: (v: { pid: number; bundle: string }) => void; reject: (e: Error) => void }>();
-	const sims = new Map<string, { resolve: (v: Extract<DisplaySimWindow, { stream: number }>) => void; reject: (e: Error) => void }>();
 	const appsWait: ((a: DisplayApp[]) => void)[] = [];
 	const simsWait: ((s: DisplaySim[]) => void)[] = [];
 	const exits = new Map<number, { resolve: () => void; reject: (e: Error) => void }[]>();
@@ -438,16 +475,14 @@ export function startDisplay(stream: KwNodeStream, opts: DisplayOptions): Displa
 				send(encodeRecord(D.simsGet));
 			});
 		},
-		simOpen(udid, boot) {
+		simOpen(udid) {
+			const lid = `l${++launchSeq}`;
 			return new Promise((resolve, reject) => {
 				if (ended) return reject(new Error("the display session ended"));
-				sims.get(udid)?.reject(new Error("opened again"));
-				sims.set(udid, { resolve, reject });
-				send(json(D.simOpen, { udid, ...(boot ? { boot: true } : {}) }));
+				launches.set(lid, { resolve, reject });
+				send(json(D.simOpen, { id: lid, udid }));
 			});
 		},
-		simInput: (udid, command) => send(json(D.simInput, { ...command, udid })),
-		simClose: (udid, shutdown) => send(json(D.simClose, { udid, ...(shutdown ? { shutdown: true } : {}) })),
 		drop: (x, y, paths) => send(json(D.drop, { x, y, paths })),
 		audioIn(captured, packet) {
 			const b = new Uint8Array(8 + packet.length);
@@ -542,13 +577,7 @@ export function startDisplay(stream: KwNodeStream, opts: DisplayOptions): Displa
 			case "clipboard": s.onClipboard?.(r.clipboard); break;
 			case "audio": s.onAudio?.(r.audio); break;
 			case "sims": s.onSims?.(r.sims); for (const f of simsWait.splice(0)) f(r.sims); break;
-			case "simWindow": {
-				const sw = r.simWindow, wait = sims.get(sw.udid);
-				sims.delete(sw.udid);
-				if (wait) "error" in sw ? wait.reject(new Error(sw.error)) : wait.resolve(sw);
-				s.onSimWindow?.(sw);
-				break;
-			}
+			case "shape": s.onShape?.(r.shape); break;
 			case "error": s.onError?.(r.message); break;
 		}
 	};
@@ -623,11 +652,9 @@ export function startDisplay(stream: KwNodeStream, opts: DisplayOptions): Displa
 		const gone = new Error(error ? `the display session ended: ${error}` : "the display session ended");
 		rejectReady(gone);
 		for (const l of launches.values()) l.reject(gone);
-		for (const l of sims.values()) l.reject(gone);
 		for (const l of exits.values()) for (const x of l) x.reject(gone);
 		exits.clear();
 		launches.clear();
-		sims.clear();
 		appsWait.length = simsWait.length = 0;
 		stream.close();
 		return error ? { error } : {};
@@ -637,6 +664,7 @@ export function startDisplay(stream: KwNodeStream, opts: DisplayOptions): Displa
 		version: DISPLAY_VERSION, session: id, width: Math.round(opts.width), height: Math.round(opts.height), scale: opts.scale ?? 2, fps: opts.fps ?? 60,
 		codecs: opts.codecs ?? ["hevc", "h264"], lossless: opts.lossless ?? true, audio: opts.audio ?? true,
 		webtransport: opts.webtransport !== false && !!opts.host && !!(opts.WebTransport ?? (globalThis as { WebTransport?: unknown }).WebTransport),
+		...(opts.cascade ? { cascade: opts.cascade } : {}),
 	}));
 	return s;
 }

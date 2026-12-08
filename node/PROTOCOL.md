@@ -294,11 +294,13 @@ The program runs as the node's README.md, Remote execution, describes.
 ## Statistics
 
 STATS (channel 0, after the hello, with or without a lease) is answered
-by STATS_REPLY, whose JSON tells what the node moved since it started and
-what each lease (until it ends) moved and its cores did:
+by STATS_REPLY, whose JSON tells what the machine has now, what the node
+moved since it started and what each lease (until it ends) moved and its
+cores did:
 
 ```json
 {"uptime_ms": 0,
+ "machine": {"cpus": 8, "mem_total": 0, "mem_available": 0, "cpu_busy": 0, "cpu_total": 0},
  "total": {"RUN": {"in": 0, "in_bytes": 0, "out": 0, "out_bytes": 0}},
  "leases": [{"id": 1, "cores": 1, "ram": 0, "sessions": 2,
    "types": {"RUN": {"in": 0, "in_bytes": 0, "out": 0, "out_bytes": 0}},
@@ -317,5 +319,10 @@ what each lease (until it ends) moved and its cores did:
   the RUN loop, pages installed from RUNs, written pages sent back and
   their encoded size (address and encoding included), and EVENTs by kind
   (`tick` is KW_EV_BUDGET; `other` illegal, breakpoint and misaligned).
+- `machine`: its CPUs and memory as the node sees them at start (within
+  its cgroup's limits; README.md, macOS nodes for a Mac's), and the CPUs'
+  cumulative ticks since boot, busy and in all (no `cpu_busy` where they
+  are unknown): the use between two STATS is the change of one over the
+  other's.
 - What a connection moves after it left its lease (the answer to a RUN
   cut short when it closes) counts in `total` only.

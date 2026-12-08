@@ -41,7 +41,7 @@
 //   Installing" lines; apt's APT::Status-Fd lines, dlstatus and pmstatus, on
 //   stdout) as progress, step and safety; status lines stay out of the log.
 import { useSyncExternalStore, type ReactNode } from "react";
-import type { AppIcon, AppMeta, Distro } from "./apps/types.ts";
+import type { AppIcon, AppMeta, Distro, ImageIcon } from "./apps/types.ts";
 import { KW } from "./kw.ts";
 import { createStore } from "./store.ts";
 import { wm } from "./wm.ts";
@@ -57,7 +57,7 @@ export interface Install {
 	/** The app's id. */
 	id: string;
 	title: string;
-	icon: string | AppIcon;
+	icon: string | AppIcon | ImageIcon;
 	colors?: [string, string];
 	state: InstallState;
 	/** The line under the title: what it does now, or the failure. */
@@ -180,7 +180,7 @@ export function showInstaller(appId: string): boolean {
  * window's content (components/Installer.tsx for this app), given by the
  * caller so this module needs no components.
  */
-export function runInstall(app: { id: string; title: string; icon?: string | AppIcon; colors?: [string, string] }, meta: AppMeta,
+export function runInstall(app: { id: string; title: string; icon?: string | AppIcon | ImageIcon; colors?: [string, string] }, meta: AppMeta,
 	content: ReactNode, task: (ctl: InstallCtl) => Promise<void>): Promise<boolean> {
 	const id = app.id;
 	if (running.has(id)) { showInstaller(id); return Promise.resolve(false); }

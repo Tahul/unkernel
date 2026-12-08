@@ -9,6 +9,8 @@
 // A new group: a folder with an index.ts (defineGroup()), added below.
 // The groups are registered in the page's desktop (wm.ts desktop.apps), whose
 // pins (pins.ts) resolve against them; the registry holds these same objects.
+// Groups added at run time (the machines: machines.ts) join them there: the
+// launchers list liveGroups() / useGroups(), `top` groups first.
 import agents from "./agents/index.ts";
 import browsers from "./browsers/index.ts";
 import desktop from "./desktop/index.ts";
@@ -20,6 +22,7 @@ import runtimes from "./runtimes/index.ts";
 import servers from "./servers/index.ts";
 import system from "./system/index.ts";
 import tools from "./tools/index.ts";
+import { useSyncExternalStore } from "react";
 import type { App, Group } from "./types.ts";
 import { desktop as pageDesktop } from "../wm.ts";
 
@@ -30,3 +33,16 @@ export const APPS: App[] = GROUPS.flatMap((g) => g.apps);
 // Registered once per evaluation: a hot update that runs this module again takes the old groups back first.
 const unregister = pageDesktop.apps.add(GROUPS);
 import.meta.hot?.dispose(unregister);
+
+let sorted: { from: readonly Group[]; groups: readonly Group[] } | undefined;
+/** The registry's groups now (GROUPS and those added at run time), `top` ones first. */
+export function liveGroups(): readonly Group[] {
+	const from = pageDesktop.apps.state$.get().groups as readonly Group[];
+	if (sorted?.from !== from) sorted = { from, groups: [...from].sort((a, b) => Number(!!b.top) - Number(!!a.top)) };
+	return sorted.groups;
+}
+/** liveGroups(), re-rendering when a group comes or goes. */
+export function useGroups(): readonly Group[] {
+	useSyncExternalStore(pageDesktop.apps.state$.subscribe, pageDesktop.apps.state$.get);
+	return liveGroups();
+}

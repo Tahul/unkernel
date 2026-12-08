@@ -112,6 +112,16 @@ final class Manager {
         var session: Session?
         c.onRecord = { [weak self] type, payload in
             if let s = session { s.receive(type, payload); return }
+            // Before HELLO, the lists alone (DISPLAY.md: a tab's menus list a
+            // Mac's apps without a session, so without a virtual display).
+            if type == In.appsGet.rawValue {
+                DispatchQueue.global(qos: .userInitiated).async { c.send(record(.apps, json(AppCatalog.list())), .control) }
+                return
+            }
+            if type == In.simsGet.rawValue {
+                DispatchQueue.global(qos: .userInitiated).async { c.send(record(.sims, Sims.list()), .control) }
+                return
+            }
             guard type == In.hello.rawValue else { return }
             guard let h = parseJSON(payload), (h["version"] as? Int ?? 1) == 1 else {
                 c.send(record(.error, json(["message": "HELLO: version 1 expected"])), .control)

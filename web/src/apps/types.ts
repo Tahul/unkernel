@@ -108,7 +108,7 @@ interface AppBase {
 	 * letter), or a pictogram as inline SVG markup in `viewBox` (default
 	 * "0 0 24 24"), filled white (currentColor) unless the markup sets its own.
 	 */
-	icon?: string | AppIcon;
+	icon?: string | AppIcon | ImageIcon;
 	/** The tile's gradient, top left to bottom right (CSS colours). */
 	colors?: [string, string];
 	/** wayland: the Wayland desktop (wayland.ts: a kernel with vsock and kwshm); vk: guest Vulkan (the Vulkan option); serial: Web Serial, for the guest's serial ports (serial.ts); bluetooth: Web Bluetooth, for the guest's adapter (bluetooth.ts); camera: the guest's /dev/video0 (kwcam, ?cam); cpus: at least this many CPUs (the SMP kernel, the CPUs option). */
@@ -199,6 +199,10 @@ export interface GroupDef {
 	colors?: [string, string];
 	/** Its apps sit at the launcher's top level, not in a folder. */
 	inline?: boolean;
+	/** Listed first, ahead of the other groups (the menus' Machines: machines.ts). */
+	top?: boolean;
+	/** False: no folder or category of its own; its apps are in All Applications and search only (each machine's apps). */
+	category?: false;
 }
 export interface Group extends GroupDef {
 	apps: App[];

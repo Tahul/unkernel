@@ -451,6 +451,27 @@
 .wm-win[data-frame="normal"]:not([data-max]):has(> .wm-body[data-app="wayland"]) { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
 .wm-win .wm-body[data-app="wayland"] { overflow: visible; border-radius: 0; background: none; }
 .wm-body[data-app="wayland"] > .wland-window { z-index: var(--z-win-wland); }
+/* A Mac window (macapps.ts): the Mac draws its frame, the page only clips it
+   to its outline (border-radius, or a SHAPE mask) and casts a Mac's shadow
+   along it, deeper while focused; the WM's frame, background and shadow are
+   off, so nothing of the display's black shows round its corners. A masked
+   window's shadow is a drop-shadow of the body (it follows the mask); a
+   rounded one's a box-shadow (cheaper while the picture changes). */
+.wm-win:has(> .wm-body[data-app="mac"]) { border: 0; border-radius: 0; background: none; box-shadow: none; }
+.wm-win .wm-body[data-app="mac"] { overflow: visible; border-radius: 0; background: none; }
+.mac-win, .mac-pop { --mac-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.45), 0 8px 24px rgb(0 0 0 / 0.28); }
+.wm-win[data-focused] .mac-win { --mac-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.5), 0 22px 60px rgb(0 0 0 / 0.45); }
+.mac-win:not([data-shape]), .mac-pop:not([data-shape]) { box-shadow: var(--mac-shadow); }
+.wm-body[data-app="mac"]:has(> .mac-win[data-shape]) { filter: drop-shadow(0 8px 20px rgb(0 0 0 / 0.3)); }
+.wm-win[data-focused] .wm-body[data-app="mac"]:has(> .mac-win[data-shape]) { filter: drop-shadow(0 18px 40px rgb(0 0 0 / 0.42)); }
+.mac-pop[data-kind="menubar"] { box-shadow: none; }
+.mac-canvas { display: block; }
+/* The session's key sink (macapps.ts): holds the DOM focus and takes an
+   input method's composition; unseen, still focusable. */
+.mac-sink {
+	position: absolute; left: 0; top: 0; width: 1px; height: 1px; padding: 0; border: 0;
+	opacity: 0; resize: none; overflow: hidden; caret-color: transparent; pointer-events: none;
+}
 .wm-body[data-app="terminal"] { padding: 6px 2px 2px 10px; }
 #app.compact .wm-body[data-app="terminal"] { padding: 4px 2px 2px 8px; }
 /* Resize edges and corners, half outside the frame. */

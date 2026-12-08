@@ -6,7 +6,9 @@
 // display's rate for a second after anything stirs (an AX notification of
 // the session's apps, input, a captured frame). The kind of a layer-0 window
 // comes from its AX role (sheet, popover, dialog), looked up once per window.
-// Runs on the session's queue.
+// Each window's outline (Outlines.swift) is measured 200 ms after it appears
+// or its size changes, one capture at a time per window; a mask goes out as
+// SHAPE before the WINDOWS that names it. Runs on the session's queue.
 import AppKit
 
 struct WindowInfo: Equatable {
@@ -48,6 +50,17 @@ final class WindowTracker {
     /// Per pid: a regular app (windows of its own), asked once.
     private var regular: [pid_t: Bool] = [:]
     var onChange: ((Data) -> Void)?
+    /// The display's scale (outlines are measured in its pixels).
+    var scale: () -> Int = { 1 }
+    /// SHAPE: window, serial, PNG.
+    var onShape: ((CGWindowID, UInt32, Data) -> Void)?
+    private struct Measured { var size: CGSize; var outline: Outline?; var serial: UInt32 }
+    /// Per window: its outline and the size it was measured at; the size a
+    /// measurement is due for (and when), or running.
+    private var outlines: [CGWindowID: Measured] = [:]
+    private var due: [CGWindowID: (size: CGSize, at: Double)] = [:]
+    private var measuring = Set<CGWindowID>()
+    private var serial: UInt32 = 0
 
     init(queue: DispatchQueue, bounds: @escaping () -> CGRect, fps: @escaping () -> Int) {
         self.queue = queue; self.bounds = bounds; self.fps = fps
@@ -68,8 +81,15 @@ final class WindowTracker {
         }
     }
 
-    /// The next WINDOWS goes out even if unchanged (a resumed stream).
-    func resend() { queue.async { [self] in lastJSON = Data(); poll() } }
+    /// The next WINDOWS goes out even if unchanged, after the SHAPEs it names
+    /// (a resumed stream: the tab has none of them).
+    func resend() {
+        queue.async { [self] in
+            for (id, m) in outlines { if case .mask(let png) = m.outline { onShape?(id, m.serial, png) } }
+            lastJSON = Data()
+            poll()
+        }
+    }
 
     func element(_ id: CGWindowID) -> AXUIElement? {
         if let e = elements[id] { return e }
@@ -157,6 +177,16 @@ final class WindowTracker {
         for i in out.indices where out[i].parent == nil && ["menu", "tooltip", "popover", "sheet"].contains(out[i].kind) {
             out[i].parent = out[(i + 1)...].first { $0.pid == out[i].pid && ["normal", "panel", "modal"].contains($0.kind) }?.id
         }
+        // A panel wholly inside a bigger window of its app is a part of it (a
+        // title bar's accessory: TextEdit's tab button, Simulator's device
+        // button): its pixels are in that window's crop, and clicks reach it
+        // there (input goes to the window under the point).
+        let all = out
+        out.removeAll { p in
+            p.kind == "panel" && all.contains { c in
+                c.id != p.id && c.pid == p.pid && ["normal", "modal"].contains(c.kind) && c.frame.contains(p.frame) && c.frame.width * c.frame.height > p.frame.width * p.frame.height
+            }
+        }
         if let front, let fid = AX.focusedWindow(front), let i = out.firstIndex(where: { $0.id == fid }) { out[i].focused = true }
         // The session's minimized windows: gone from the screen, still the app's.
         let pids = sessionPids()
@@ -169,16 +199,61 @@ final class WindowTracker {
             }
         }
         list = out
+        outlinesDue(out)
         let j = json(out.map { w -> [String: Any] in
             var o: [String: Any] = ["id": w.id, "pid": w.pid, "app": w.app, "bundle": w.bundle, "title": w.title,
                                     "x": w.frame.minX - b.minX, "y": w.frame.minY - b.minY, "w": w.frame.width, "h": w.frame.height,
                                     "kind": w.kind, "focused": w.focused, "minimized": w.minimized]
             if let p = w.parent { o["parent"] = p }
+            switch outlines[w.id]?.outline {
+            case .radius(let r): o["radius"] = r
+            case .mask: o["shape"] = outlines[w.id]!.serial
+            case nil: break
+            }
             return o
         })
         if j != lastJSON {
             lastJSON = j
             onChange?(j)
         }
+    }
+
+    /// Outlines to measure: windows new or resized (the menu bar's are
+    /// rectangles), each once its size held for 200 ms.
+    private func outlinesDue(_ ws: [WindowInfo]) {
+        let now = monoMs(), live = Set(ws.map(\.id))
+        for id in outlines.keys where !live.contains(id) { outlines.removeValue(forKey: id) }
+        for id in due.keys where !live.contains(id) { due.removeValue(forKey: id) }
+        for w in ws where w.kind != "menubar" && !w.minimized {
+            if outlines[w.id]?.size == w.frame.size { due.removeValue(forKey: w.id); continue }
+            if due[w.id]?.size != w.frame.size { due[w.id] = (w.frame.size, now + 200) }
+        }
+        for (id, d) in due where d.at <= now && !measuring.contains(id) {
+            measuring.insert(id)
+            let sc = scale()
+            Task { [weak self] in
+                let o = await Outlines.measure(id, scale: sc)
+                self?.queue.async { self?.measured(id, size: d.size, outline: o) }
+            }
+        }
+    }
+
+    private func measured(_ id: CGWindowID, size: CGSize, outline: Outline?) {
+        measuring.remove(id)
+        // Resized meanwhile: measured again when it settles.
+        guard due[id]?.size == size else { return }
+        due.removeValue(forKey: id)
+        var m = outlines[id] ?? Measured(size: size, outline: nil, serial: 0)
+        m.size = size
+        if outline != m.outline {
+            m.outline = outline
+            if case .mask(let png) = outline {
+                serial &+= 1
+                m.serial = serial
+                onShape?(id, serial, png)
+            }
+        }
+        outlines[id] = m
+        poll()
     }
 }

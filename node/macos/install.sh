@@ -123,7 +123,7 @@ if [ -d "$SRC_APP" ]; then
 <dict>
 	<key>Label</key><string>$APP_LABEL</string>
 	<key>ProgramArguments</key>
-	<array><string>$APP_DIR/kwdisplay.app/Contents/MacOS/kwdisplay</string><string>--socket</string><string>$SOCK</string><string>--wt-port</string><string>$WT_PORT</string></array>
+	<array><string>$APP_DIR/kwdisplay.app/Contents/MacOS/kwdisplay</string><string>--socket</string><string>$SOCK</string><string>--wt-port</string><string>$WT_PORT</string><string>--pointer</string><string>hid</string></array>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
 	<key>LimitLoadToSessionType</key><string>Aqua</string>
