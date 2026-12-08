@@ -80,6 +80,7 @@ a guest uses several nodes, their cores one CPU range after another.
 | `src/log.zig`, `src/sys.zig` | the log (a line on stderr per event); raw system calls' results as errors |
 | `src/os.zig`, `src/os_darwin.zig` | the system calls of the portable code: std.os.linux's on Linux, libSystem's under the same names and conventions on macOS |
 | `macos/install.sh` | a macOS node's setup: kwuser, the LaunchAgent, the exports, nfsd (macOS nodes) |
+| `deploy.sh` | `node/deploy.sh BUILD HOST...`: this checkout onto Linux machines that run it as systemd units (kwnode, kwhead, the GPU relays, kwapp), built on BUILD, each unit checked after its restart |
 | `smi-relay.mjs` | `gpu_smi`: this machine's `nvidia-smi`, read-only queries only |
 | `kwapp` | a program on the GPU in a headless X server, its screen streamed as NVENC video (Native GPU apps) |
 | `bench/executors.mjs` | the executors compared on the kwemu benchmark guests |
